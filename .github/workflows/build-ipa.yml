@@ -1,0 +1,84 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: UVK10BLE (Release, unsigned)
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      PROJECT: UVK10BLE.xcodeproj
+      TARGET: UVK10BLE
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          xcodebuild -version
+          sw_vers
+          xcodebuild -project "$PROJECT" -list || true
+
+      - name: Build (Release / device / unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project "$PROJECT" \
+            -target "$TARGET" \
+            -configuration Release \
+            -sdk iphoneos \
+            CONFIGURATION_BUILD_DIR="$PWD/out" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build 2>&1 | tee build.log
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=$(ls -d out/*.app | head -n1)
+          echo "APP=$APP"
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          NAME="UVK10BLE-${VERSION}-${BUILD}-unsigned.ipa"
+          rm -rf Payload && mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry "$NAME" Payload
+          shasum -a 256 "$NAME" | tee "$NAME.sha256"
+          echo "IPA_NAME=$NAME" >> "$GITHUB_ENV"
+          {
+            echo "### Build result"
+            echo "- Bundle ID: \`$BUNDLE_ID\`"
+            echo "- Version: \`$VERSION ($BUILD)\`"
+            echo "- Artifact: \`$NAME\`"
+            echo "- SHA256: \`$(cut -d' ' -f1 "$NAME.sha256")\`"
+            echo "- Signed: **no** — re-sign with Sideloadly / AltStore / TrollStore"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: UVK10BLE-unsigned-ipa
+          path: |
+            ${{ env.IPA_NAME }}
+            ${{ env.IPA_NAME }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
