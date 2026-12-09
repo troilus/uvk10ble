@@ -174,10 +174,10 @@ struct RailRecord: Identifiable, Codable, Hashable {
         let pref = det && d.count >= 4 ? decodePref(d) : ""
 
         var r = RailRecord(
-            id: "lbj-\(raw.addr)-\(raw.func)-\(raw.bcd)-\(Int(now.timeIntervalSince1970))",
+            id: "lbj-\(raw.addr)-\(raw.functionBits)-\(raw.bcd)-\(Int(now.timeIntervalSince1970))",
             kind: .lbj, time: now, rssi: rssi,
-            trainNo: "--", direction: direction(raw.funcBits), speed: "-", km: "-",
-            address: raw.addr, funcBits: raw.funcBits, bcd: raw.bcd, hasDetail: det
+            trainNo: "--", direction: direction(raw.functionBits), speed: "-", km: "-",
+            address: raw.addr, funcBits: raw.functionBits, bcd: raw.bcd, hasDetail: det
         )
         guard chars.count >= 15 else { return r }
 

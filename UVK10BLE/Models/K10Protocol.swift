@@ -35,7 +35,7 @@ enum K10Protocol {
     struct RailRawRecord {
         let type: UInt8        // 1 = LBJ, 2 = TDCS
         let addr: UInt32       // LBJ address (0 for TDCS)
-        let func: UInt8        // LBJ function bits
+        let functionBits: UInt8 // LBJ function bits
         let bcd: String        // LBJ raw BCD characters
         let frame: Data        // TDCS raw 45-byte frame
     }
@@ -65,9 +65,9 @@ enum K10Protocol {
                         bcd.append(Character(UnicodeScalar(payload[payload.startIndex + k])))
                     }
                 }
-                records.append(RailRawRecord(type: 1, addr: addr, func: fun, bcd: bcd, frame: Data()))
+                records.append(RailRawRecord(type: 1, addr: addr, functionBits: fun, bcd: bcd, frame: Data()))
             } else if type == 2 && plen >= 45 {
-                records.append(RailRawRecord(type: 2, addr: 0, func: 0, bcd: "", frame: Data(payload.prefix(45))))
+                records.append(RailRawRecord(type: 2, addr: 0, functionBits: 0, bcd: "", frame: Data(payload.prefix(45))))
             }
             i += 2 + plen
         }
