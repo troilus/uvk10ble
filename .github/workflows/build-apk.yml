@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    name: UVK10 RAIL (unsigned APK)
+    name: UVK10 RAIL (signed APK)
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -31,27 +31,51 @@ jobs:
           set -o pipefail
           gradle :app:assembleRelease --no-daemon 2>&1 | tee ../apk-build.log
 
-      - name: Package unsigned APK
+      - name: Sign APK (v2 + v3)
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
         run: |
           set -euo pipefail
           APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -n1)
-          echo "APK=$APK"
-          cp "$APK" UVK10Rail-release-unsigned.apk
-          shasum -a 256 UVK10Rail-release-unsigned.apk > UVK10Rail-release-unsigned.apk.sha256
+          echo "unsigned=$APK"
+          echo "$SIGNING_KEYSTORE_BASE64" | base64 -d > /tmp/signing.jks
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "apksigner not found in SDK; installing build-tools 35.0.0"
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" >/dev/null 2>&1 || true
+            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n1)
+          fi
+          echo "apksigner=$APKSIGNER"
+          "$APKSIGNER" sign \
+            --ks /tmp/signing.jks \
+            --ks-key-alias "$SIGNING_KEY_ALIAS" \
+            --ks-pass "pass:$SIGNING_STORE_PASSWORD" \
+            --key-pass "pass:$SIGNING_KEY_PASSWORD" \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out UVK10Rail-release-signed.apk \
+            "$APK"
+          rm -f /tmp/signing.jks
+          "$APKSIGNER" verify --verbose UVK10Rail-release-signed.apk | head -n 20
+          shasum -a 256 UVK10Rail-release-signed.apk > UVK10Rail-release-signed.apk.sha256
           {
             echo "### Android RAIL build result"
-            echo "- Artifact: \`UVK10Rail-release-unsigned.apk\`"
-            echo "- SHA256: \`$(cut -d' ' -f1 UVK10Rail-release-unsigned.apk.sha256)\`"
-            echo "- Signed: **no** — sign with apksigner before installing"
+            echo "- Artifact: \`UVK10Rail-release-signed.apk\`"
+            echo "- SHA256: \`$(cut -d' ' -f1 UVK10Rail-release-signed.apk.sha256)\`"
+            echo "- Signed: **yes** (APK Signature Scheme v2 + v3, self-signed)"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload APK
+      - name: Upload signed APK
         uses: actions/upload-artifact@v4
         with:
-          name: UVK10Rail-unsigned-apk
+          name: UVK10Rail-signed-apk
           path: |
-            UVK10Rail-release-unsigned.apk
-            UVK10Rail-release-unsigned.apk.sha256
+            UVK10Rail-release-signed.apk
+            UVK10Rail-release-signed.apk.sha256
           if-no-files-found: error
           retention-days: 30
 
