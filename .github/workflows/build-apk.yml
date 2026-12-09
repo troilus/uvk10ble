@@ -1,0 +1,65 @@
+name: Build Android RAIL APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: UVK10 RAIL (unsigned APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Build (Release, unsigned)
+        working-directory: android
+        run: |
+          set -o pipefail
+          gradle :app:assembleRelease --no-daemon 2>&1 | tee ../apk-build.log
+
+      - name: Package unsigned APK
+        run: |
+          set -euo pipefail
+          APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -n1)
+          echo "APK=$APK"
+          cp "$APK" UVK10Rail-release-unsigned.apk
+          shasum -a 256 UVK10Rail-release-unsigned.apk > UVK10Rail-release-unsigned.apk.sha256
+          {
+            echo "### Android RAIL build result"
+            echo "- Artifact: \`UVK10Rail-release-unsigned.apk\`"
+            echo "- SHA256: \`$(cut -d' ' -f1 UVK10Rail-release-unsigned.apk.sha256)\`"
+            echo "- Signed: **no** — sign with apksigner before installing"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: UVK10Rail-unsigned-apk
+          path: |
+            UVK10Rail-release-unsigned.apk
+            UVK10Rail-release-unsigned.apk.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-build-log
+          path: apk-build.log
+          if-no-files-found: ignore
+          retention-days: 7

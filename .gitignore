@@ -26,3 +26,12 @@ xcuserdata/
 # Stray local scratch binaries / backups
 /K10Protocol
 *.bin
+
+# Android (RAIL app)
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+android/.idea/
+*.apk
+!android/app/build/outputs/**/*.apk
