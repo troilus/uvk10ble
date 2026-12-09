@@ -119,11 +119,11 @@ object BleProtocol {
             val payload = body.copyOfRange(i + 2, i + 2 + plen)
             if (type == 1 && plen >= 5) {
                 val addr = readU32(payload, 0)
-                val fun = payload[4].toInt() and 0xFF
+                val funBits = payload[4].toInt() and 0xFF
                 val bcd = if (payload.size > 5)
                     String(payload.copyOfRange(5, payload.size), Charsets.ISO_8859_1)
                 else ""
-                records.add(RailRawRecord(1, addr, fun, bcd, ByteArray(0)))
+                records.add(RailRawRecord(1, addr, funBits, bcd, ByteArray(0)))
             } else if (type == 2 && plen >= 45) {
                 records.add(RailRawRecord(2, 0u, 0, "", payload.copyOfRange(0, 45)))
             }

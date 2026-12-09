@@ -161,24 +161,15 @@ class BleManager(private val appContext: Context) {
                 connectDeferred?.complete(false)
                 return
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val cccd = notifyChar!!.getDescriptor(
-                    java.util.UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
-                cccd?.let {
-                    it.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    g.setDescriptorValue(it)
-                }
-            } else {
+            @Suppress("DEPRECATION")
+            g.setCharacteristicNotification(notifyChar, true)
+            val cccd = notifyChar!!.getDescriptor(
+                java.util.UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
+            cccd?.let {
                 @Suppress("DEPRECATION")
-                g.setCharacteristicNotification(notifyChar, true)
-                val cccd = notifyChar!!.getDescriptor(
-                    java.util.UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
-                cccd?.let {
-                    @Suppress("DEPRECATION")
-                    it.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    @Suppress("DEPRECATION")
-                    g.writeDescriptor(it)
-                }
+                it.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                @Suppress("DEPRECATION")
+                g.writeDescriptor(it)
             }
             _state.value = BleState.Connected
             connectDeferred?.complete(true)
