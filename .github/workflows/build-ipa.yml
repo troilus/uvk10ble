@@ -9,7 +9,7 @@ permissions:
 jobs:
   build:
     name: UVK10BLE (Release, unsigned)
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 40
     env:
       PROJECT: UVK10BLE.xcodeproj
