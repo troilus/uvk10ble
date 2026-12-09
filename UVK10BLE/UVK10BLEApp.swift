@@ -27,6 +27,7 @@ enum AppTab: Int, Hashable {
     case radio = 2
     case channels = 3
     case settings = 4
+    case rail = 5
 }
 
 struct MainTabView: View {
@@ -80,6 +81,13 @@ struct MainTabView: View {
                         Label("设置", systemImage: "gearshape.fill")
                     }
                     .tag(AppTab.settings)
+
+                // 6. 铁路 RAIL（LBJ/TDCS 解码 + 列车位置地图）
+                RailTabView()
+                    .tabItem {
+                        Label("RAIL", systemImage: "train.side.front.car")
+                    }
+                    .tag(AppTab.rail)
             }
             .id(loc.language)
         }

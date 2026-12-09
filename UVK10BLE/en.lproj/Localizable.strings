@@ -399,3 +399,12 @@
 "已同步时间与蓝牙定位" = "Synced time & BLE GPS";
 "保存" = "Save";
 "已本地保存 CH-%d（点击写入电台后生效）" = "Saved CH-%d locally (tap Write to Radio to apply)";
+
+"RAIL" = "RAIL";
+"记录" = "Records";
+"RAILMAP" = "RAILMAP";
+"Rail 子视图" = "Rail views";
+"暂无 LBJ/TDCS 记录" = "No LBJ/TDCS records";
+"连接蓝牙后，解码的列车信息会实时出现" = "Connect Bluetooth to see decoded trains live";
+"已选：" = "Selected: ";
+"暂无列车定位（仅 LBJ 详情含经纬度）" = "No train positions (only LBJ detail carries coordinates)";

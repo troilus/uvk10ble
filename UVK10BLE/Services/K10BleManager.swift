@@ -95,6 +95,7 @@ final class K10BleManager: NSObject, ObservableObject {
     @Published var recentLogs: [String] = []
 
     var onAprsFrameReceived: ((Data) -> Void)?
+    var onRailFrameReceived: ((K10Protocol.DecodedFrame) -> Void)?
     var onLog: ((String) -> Void)?
 
     private var central: CBCentralManager!
@@ -420,6 +421,12 @@ final class K10BleManager: NSObject, ObservableObject {
         throw lastError
     }
 
+    /// Poll the decoded-page ring once (fallback for pages missed by the
+    /// unsolicited 0x0744 push, e.g. before the BLE link was up).
+    func pollRailRecords() async throws -> K10Protocol.DecodedFrame {
+        try await sendCommand(K10Protocol.makeRailPoll(), expectReply: K10Protocol.repRailPoll, timeoutSeconds: 3.5)
+    }
+
 
     func sendAprsFrame(_ ax25: Data) async throws {
         let frame = K10Protocol.makeSendAprs(ax25Frame: ax25)
@@ -704,6 +711,11 @@ extension K10BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
                         let ax25 = f.body.subdata(in: 4..<(4 + len))
                         self.onAprsFrameReceived?(ax25)
                     }
+                    continue
+                }
+                if f.cmd == K10Protocol.indRailPush {
+                    // 0x0744: unsolicited decoded page, never consumes a waiter.
+                    self.onRailFrameReceived?(f)
                     continue
                 }
                 if let waiter = self.pendingWaiter, waiter.expectedCmd == f.cmd {

@@ -82,6 +82,13 @@ final class RadioStore: ObservableObject {
     }
     private var recentOwnTx: [(key: String, at: Date)] = []
 
+    // MARK: - Railway LBJ / TDCS (UV-K10 Pro LBJ firmware)
+    @Published var railRecords: [RailRecord] = []
+    @Published var railMapVersion: Int = 0
+    @Published var railConnected: Bool = false
+    private var railPollTask: Task<Void, Never>?
+    private var railSeenKeys: Set<String> = []
+
     // MARK: - Satellites
     @Published var satellites: [AmateurSatellite] = SatelliteEngine.defaultCatalog
     @Published var upcomingPasses: [SatellitePass] = []
@@ -193,6 +200,11 @@ final class RadioStore: ObservableObject {
         ble.onAprsFrameReceived = { [weak self] ax25 in
             self?.handleIncomingAX25(ax25)
         }
+
+        ble.onRailFrameReceived = { [weak self] frame in
+            self?.handleIncomingRailFrame(frame)
+        }
+        loadRailCache()
     }
 
     /// 异步启动初始化（在 MainTabView .task 中执行，避免阻塞 App 启动主线程导致白屏）
@@ -395,6 +407,69 @@ final class RadioStore: ObservableObject {
         livePolling = false
         pollTask?.cancel()
         pollTask = nil
+    }
+
+    // MARK: - Railway page polling (fallback for the 0x0744 push)
+    /// Called on the RAIL tab appearing: start a slow poll that catches any
+    /// pages missed while BLE was not linked.  Live push remains the primary path.
+    func startRailPolling() {
+        railConnected = true
+        railPollTask?.cancel()
+        railPollTask = Task { [weak self] in
+            while let self, !Task.isCancelled, self.railConnected {
+                if self.ble.state.isConnected && !self.isBusy && !self.handshakeRunning {
+                    await self.pollRailOnce()
+                }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    func stopRailPolling() {
+        railConnected = false
+        railPollTask?.cancel()
+        railPollTask = nil
+    }
+
+    private func pollRailOnce() async {
+        do {
+            let frame = try await ble.pollRailRecords()
+            ingestRailFrame(frame)
+        } catch {
+            // Polling is best-effort; the unsolicited push covers live pages.
+        }
+    }
+
+    private func handleIncomingRailFrame(_ frame: K10Protocol.DecodedFrame) {
+        ingestRailFrame(frame)
+    }
+
+    /// Parse a 0x0744/0x0741 frame body into records, dedupe, cap the list.
+    private func ingestRailFrame(_ frame: K10Protocol.DecodedFrame) {
+        let parsed = K10Protocol.parseRailBody(frame.body)
+        let now = Date()
+        var added = false
+        for raw in parsed.records {
+            let rec: RailRecord?
+            if raw.type == 1 {
+                rec = RailRecord.lbj(raw, rssi: parsed.rssi, now: now)
+            } else if raw.type == 2 {
+                rec = RailRecord.tdcs(raw, rssi: parsed.rssi, now: now)
+            } else {
+                rec = nil
+            }
+            guard let rec else { continue }
+            let key = rec.dedupKey
+            if railSeenKeys.contains(key) { continue }
+            railSeenKeys.insert(key)
+            railRecords.insert(rec, at: 0)
+            added = true
+        }
+        if added {
+            if railRecords.count > 300 { railRecords = Array(railRecords.prefix(300)) }
+            railMapVersion &+= 1
+            scheduleRailCacheSave()
+        }
     }
 
     /* 原厂 v8.02.16 协议无免锁机实时调频指令，暂注释保留
@@ -748,6 +823,40 @@ final class RadioStore: ObservableObject {
         guard let data = try? Data(contentsOf: packetsFileURL),
               let saved = try? JSONDecoder().decode([AprsPacket].self, from: data) else { return }
         packets = saved
+    }
+
+    // MARK: - Railway page cache
+    private var railFileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("k10_rail_records.json")
+    }
+    private var isRailCacheSaveTask: Task<Void, Never>? = nil
+
+    private func scheduleRailCacheSave() {
+        guard isRailCacheSaveTask == nil else { return }
+        isRailCacheSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self else { return }
+            self.isRailCacheSaveTask = nil
+            self.saveRailCache()
+        }
+    }
+
+    private func saveRailCache() {
+        let list = Array(railRecords.prefix(300))
+        let url = railFileURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(list) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    private func loadRailCache() {
+        guard let data = try? Data(contentsOf: railFileURL),
+              let saved = try? JSONDecoder().decode([RailRecord].self, from: data) else { return }
+        railRecords = Array(saved.prefix(300))
+        railSeenKeys = Set(railRecords.map { $0.dedupKey })
     }
 
     private var isStationsFileURL: URL {

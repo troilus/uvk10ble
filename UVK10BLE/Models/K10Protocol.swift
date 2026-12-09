@@ -25,6 +25,59 @@ enum K10Protocol {
     static let indAprsRx: UInt16        = 0x02E1  // unsolicited radio -> phone (len u16, pad u16, ax25[128])
     static let cmdReboot: UInt16        = 0x05DD  // reboot radio
 
+    // MARK: - Railway LBJ/TDCS (UV-K10 Pro LBJ firmware)
+    static let cmdRailPoll: UInt16      = 0x0740  // -> 0x0741 (decoded-page ring)
+    static let repRailPoll: UInt16      = 0x0741
+    static let indRailPush: UInt16      = 0x0744  // unsolicited push of one decoded page
+
+    /// One decoded page from a 0x0741/0x0744 record block.  The radio only
+    /// hands over raw pages; the field parsing lives in RailRecord.swift.
+    struct RailRawRecord {
+        let type: UInt8        // 1 = LBJ, 2 = TDCS
+        let addr: UInt32       // LBJ address (0 for TDCS)
+        let func: UInt8        // LBJ function bits
+        let bcd: String        // LBJ raw BCD characters
+        let frame: Data        // TDCS raw 45-byte frame
+    }
+
+    /// Parse a 0x0741/0x0744 body: [Len][Drops][Mode][Rssi][records...].
+    /// Each record is [type][payload len][payload].
+    static func parseRailBody(_ body: Data) -> (len: Int, drops: Int, mode: Int, rssi: Int, records: [RailRawRecord]) {
+        guard body.count >= 4 else { return (0, 0, 2, 0, []) }
+        let len = Int(body[body.startIndex])
+        let drops = Int(body[body.startIndex + 1])
+        let mode = Int(body[body.startIndex + 2])
+        let rssi = Int(Int8(bitPattern: body[body.startIndex + 3]))
+        var records: [RailRawRecord] = []
+        var i = body.startIndex + 4
+        let end = Swift.min(body.endIndex, body.startIndex + 4 + len)
+        while i + 2 <= end {
+            let type = body[i]
+            let plen = Int(body[i + 1])
+            guard i + 2 + plen <= end else { break }
+            let payload = body.subdata(in: (i + 2)..<(i + 2 + plen))
+            if type == 1 && plen >= 5 {
+                let addr = payload.readUInt32LE(at: 0)
+                let fun = payload[payload.startIndex + 4]
+                var bcd = ""
+                if payload.count > 5 {
+                    for k in 5..<payload.count {
+                        bcd.append(Character(UnicodeScalar(payload[payload.startIndex + k])))
+                    }
+                }
+                records.append(RailRawRecord(type: 1, addr: addr, func: fun, bcd: bcd, frame: Data()))
+            } else if type == 2 && plen >= 45 {
+                records.append(RailRawRecord(type: 2, addr: 0, func: 0, bcd: "", frame: Data(payload.prefix(45))))
+            }
+            i += 2 + plen
+        }
+        return (len, drops, mode, rssi, records)
+    }
+
+    static func makeRailPoll() -> Data {
+        packFrame(cmd: cmdRailPoll)
+    }
+
     static let defaultSessionId: UInt32 = 0x4B313050 // "K10P"
     static let maxFlashAddr: UInt32     = 0x1FF000
     static let maxFlashChunk: Int       = 128
