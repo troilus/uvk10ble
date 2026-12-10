@@ -24,6 +24,13 @@
   - type 2 = TDCS：原始 45 字节 A 类帧，`f[0]=0x0C, f[1]=43, f[10]=32`。
 - **K10 固件发的是 raw 页，不是合并记录**：`rx_event.c` 的独立 ring，
   `lbj_dual.c` 的 history 合并只给机器 UI 用。所以合并逻辑在 App 侧做。
+- Android（`android/app/src/main/java/com/troilus/uvk10rail/`）的 RAIL 功能已向
+  iOS 对齐：`RailTrainType.kt` 移植车次类型表；`RailRecord.kt` 有短/详情合并、
+  TDCS 18 字段、车次前缀/车型/线路/原始页；`RailRepository.kt` 做 2 s / 30 s
+  合并和 90001–91998 / 93001–94998 硬过滤（固件 HIDE9 之前就推送，必须 App 过滤）。
+  经纬度切片用 `d[30..<39]` / `d[39..<47]`（不是 6/5 字符），否则定位解不出。
+  地图白色圆角车次徽标、列表两列字段网格、定位 LBJ 点击跳地图居中也都对齐 iOS。
+  iOS 的 `RailDetailView.swift` 当前没有被引用，Android 没有新增 iOS 不存在的详情页。
 
 ## RAIL 合并规则（照 K1 `lbj_dual.c`）
 
