@@ -130,7 +130,7 @@ struct RailDetailView: View {
             row("线路", String(rec.routeCode))
             row("司机", rec.driver == "0" ? "--" :
                 "\(rec.driver)\(rec.driverExt > 0 ? " / ext \(rec.driverExt)" : "")")
-            row("状态", "\(rec.testFrame ? "TEST" : "ok") / CRC ok")
+            row("状态", (rec.testFrame ? "TEST" : "ok") + " / CRC ok")
         } else {
             row("车次前缀", rec.trainPrefix.isEmpty ? "--" : rec.trainPrefix)
             row("方向", rec.direction)
