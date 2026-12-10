@@ -160,8 +160,8 @@ struct RailRecord: Identifiable, Codable, Hashable {
         // never decode those bytes (the old fallback produced U+FFFD and the
         // 线路 row looked empty).  GB18030 is a superset of GB2312 and also
         // decodes the plain-ASCII pinyin-initial pages.
-        let gb18030 = String.Encoding(
-            rawValue: CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingGB_18030_2000))
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
         return String(bytes: bytes, encoding: gb18030)?
             .trimmingCharacters(in: .whitespaces) ??
             String(bytes: bytes, encoding: .utf8)?
