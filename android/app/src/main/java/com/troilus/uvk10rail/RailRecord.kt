@@ -1,45 +1,189 @@
 package com.troilus.uvk10rail
 
 import java.nio.charset.Charset
+import java.util.Locale
 
 /**
  * A decoded railway page — port of the iOS app's RailRecord.swift and the
- * railtnc web page's lbj.js / tdcs.js parsers. The radio hands over the raw
- * page only; all field parsing happens here.
+ * railtnc web page's lbj.js / tdcs.js parsers.  The radio hands over raw
+ * pages only; all field parsing and short/detail merging happens here.
  */
 data class RailRecord(
     val id: String,
     val kind: Kind,
-    val timeMs: Long,
-    val rssi: Int,
+    var timeMs: Long = System.currentTimeMillis(),
+    var rssi: Int = 0,
+
     var trainNo: String = "--",
     var direction: String = "--",       // 上行 / 下行 / --
     var speed: String = "-",
     var km: String = "-",
     var routeName: String = "",
     var model: String = "--",
-    var address: UInt = 0u,
-    var functionBits: Int = 0,
-    var bcd: String = "",
+
+    // Merge keys and short/detail halves
+    var trainKey: String = "",          // LBJ 6 digits, TDCS number as string
+    var trainPrefix: String = "",       // LBJ decoded prefix, TDCS class letters
+    var trainNumber: Int = 0,
+    var hasShort: Boolean = false,
     var hasDetail: Boolean = false,
-    var registration: String = "",
+    var registration: String = "",      // 8-digit model + loco number
+    var lastShortTime: Long? = null,
+    var lastDetailTime: Long? = null,
+    var rawPages: MutableList<String> = mutableListOf(),
+    var hits: Int = 1,
+
+    // LBJ detail
+    var address: UInt = 0u,
+    var funcBits: Int = 0,
+    var bcd: String = "",
     var latitude: Double? = null,
     var longitude: Double? = null,
-    // TDCS
+
+    // TDCS (all 18 fields of the A-class frame)
     var trainClass: String = "",
     var locoType: String = "",
     var locoNo: Int = 0,
-    var station: String = "",
-    var section: String = "",
-    var rawFrame: ByteArray = ByteArray(0)
+    var station: Int = 0,
+    var stationExt: Int = 0,
+    var section: Int = 0,
+    var routeCode: Int = 0,
+    var driverExt: Int = 0,
+    var kmValid: Boolean = false,
+    var kmNeg: Boolean = false,
+    var kmInc: Boolean = false,
+    var kmAbs: Int = 0,
+    var rawFrame: ByteArray = ByteArray(0),
+    var sig: String = "--",
+    var sigType: String = "--",
+    var crew: String = "--",
+    var weight: Int = 0,
+    var length10: Int = 0,
+    var cars: Int = 0,
+    var driver: String = "--",
+    var kmPost: String = "----",
+    var testFrame: Boolean = false
 ) {
     enum class Kind { LBJ, TDCS }
 
-    val dedupKey: String
+    // ---- Derived display values (mirrors RailRecord.swift) ----
+
+    val trainType: String
         get() = when (kind) {
-            Kind.LBJ -> "lbj-$address-$functionBits-$bcd"
-            Kind.TDCS -> "tdcs-" + rawFrame.joinToString("") { "%02X".format(it) }
+            Kind.LBJ -> RailTrainType.trainType(
+                if (trainPrefix.isEmpty()) trainNo else trainPrefix, trainNumber)
+            Kind.TDCS -> RailTrainType.trainType(
+                if (trainClass.isEmpty()) trainNo else trainClass, trainNumber)
         }
+
+    /** TNC-style 车次 field: 7-digit zero padding (0000846). */
+    val paddedTrainNumber: String
+        get() = String.format(Locale.US, "%07d", trainNumber)
+
+    /** D + 0000846 -> D846 (leading zeroes dropped), per the TNC page header. */
+    val displayTrain: String
+        get() = when (kind) {
+            Kind.LBJ -> if (trainKey.isEmpty()) trainNo else
+                RailTrainType.displayTrain(trainPrefix, trainKey)
+            Kind.TDCS -> RailTrainType.displayTrain(trainClass, trainNumber.toString())
+        }
+
+    /** Stable key for upsert merging (K1 history_merge priority). */
+    val mergeKey: String
+        get() = when (kind) {
+            Kind.LBJ -> when {
+                registration.isNotEmpty() -> "lbj-reg-$registration"
+                trainKey.isNotEmpty() -> "lbj-trn-$trainKey"
+                else -> "lbj-tmp-$id"
+            }
+            Kind.TDCS -> "tdcs-$trainClass-$trainNumber"
+        }
+
+    private fun rebuildTrainNo() {
+        trainNo = when (kind) {
+            Kind.LBJ -> if (trainKey.isEmpty()) "--" else
+                RailTrainType.displayTrain(trainPrefix, trainKey)
+            Kind.TDCS -> RailTrainType.displayTrain(trainClass, trainNumber.toString())
+        }
+    }
+
+    /** Fold a newer page into this record.  Short and detail own disjoint
+     *  fields, so each side only writes what it actually carries. */
+    fun merge(other: RailRecord) {
+        if (other.kind != kind) return
+        if (other.timeMs > timeMs) timeMs = other.timeMs
+        rssi = other.rssi
+        hits += other.hits
+        for (page in other.rawPages) if (!rawPages.contains(page)) rawPages.add(page)
+        if (rawPages.size > 20) {
+            rawPages = rawPages.takeLast(20).toMutableList()
+        }
+
+        when (kind) {
+            Kind.LBJ -> {
+                if (other.hasShort) {
+                    val wasShort = hasShort
+                    hasShort = true
+                    other.lastShortTime?.let { lastShortTime = it }
+                    if (other.trainKey.isNotEmpty()) {
+                        // A registration-matched detail absorbs a short-only entry.
+                        if (!wasShort || trainKey.isEmpty()) trainKey = other.trainKey
+                        trainNumber = trainKey.toIntOrNull() ?: 0
+                    }
+                    if (other.direction != "--") direction = other.direction
+                    if (other.speed != "-") speed = other.speed
+                    if (other.km != "-") km = other.km
+                    if (other.funcBits != 0) funcBits = other.funcBits
+                    if (other.address != 0u) address = other.address
+                }
+                if (other.hasDetail) {
+                    hasDetail = true
+                    other.lastDetailTime?.let { lastDetailTime = it }
+                    if (other.trainPrefix.isNotEmpty()) trainPrefix = other.trainPrefix
+                    if (other.registration.isNotEmpty()) registration = other.registration
+                    if (other.model != "--") model = other.model
+                    if (other.routeName.isNotEmpty()) routeName = other.routeName
+                    if (other.latitude != null) latitude = other.latitude
+                    if (other.longitude != null) longitude = other.longitude
+                    if (other.address != 0u) address = other.address
+                }
+                rebuildTrainNo()
+            }
+
+            Kind.TDCS -> {
+                // Newest validated frame wins; all fields come together.
+                if (other.timeMs >= timeMs) {
+                    speed = other.speed
+                    direction = other.direction
+                    trainKey = other.trainKey
+                    trainNumber = other.trainNumber
+                    trainClass = other.trainClass
+                    locoType = other.locoType
+                    locoNo = other.locoNo
+                    station = other.station
+                    stationExt = other.stationExt
+                    section = other.section
+                    routeCode = other.routeCode
+                    driverExt = other.driverExt
+                    kmValid = other.kmValid
+                    kmNeg = other.kmNeg
+                    kmInc = other.kmInc
+                    kmAbs = other.kmAbs
+                    rawFrame = other.rawFrame.copyOf()
+                    sig = other.sig
+                    sigType = other.sigType
+                    crew = other.crew
+                    weight = other.weight
+                    length10 = other.length10
+                    cars = other.cars
+                    driver = other.driver
+                    kmPost = other.kmPost
+                    testFrame = other.testFrame
+                    rebuildTrainNo()
+                }
+            }
+        }
+    }
 
     companion object {
         private const val DET_NIB = 50
@@ -80,11 +224,10 @@ data class RailRecord(
             334 to "CJ5", 335 to "CJ6", 400 to "GCD-1000J", 403 to "GX-160"
         )
 
-        private fun isLbj(a: UInt) = ((a - 1233999u) <= 3u)
-        private fun hasDetail(a: UInt, len: Int): Boolean {
-            if (!isLbj(a)) return false
-            return if (a >= 1234001u) len >= DET_MIN else len >= DET_MERGED
-        }
+        private val SIG_NAMES = listOf("始发车", "编组站", "出站", "进站", "通过", "预告", "容许")
+        private val CREW_NAMES = listOf("本务 货", "本务 客", "补机 货", "补机 客")
+
+        private fun isLbj(a: UInt) = (a - 1233999u) <= 3u
         private fun direction(f: Int) = if (f == 3) "上行" else if (f == 1) "下行" else "--"
 
         private fun digv(s: List<Char>, n: Int): Int {
@@ -95,6 +238,7 @@ data class RailRecord(
             }
             return v
         }
+
         private fun bcdpad(s: List<Char>, n: Int): Boolean {
             var any = false
             for (i in 0 until kotlin.math.min(n, s.size)) {
@@ -105,6 +249,7 @@ data class RailRecord(
             }
             return any
         }
+
         private fun dmsToDeg(s: List<Char>, dg: Int, hemi: Char): Double? {
             if (s.size < dg + 6) return null
             for (i in 0 until dg + 6) if (s[i] !in '0'..'9') return null
@@ -116,6 +261,7 @@ data class RailRecord(
             if (hemi == 'W' || hemi == 'S') v = -v
             return v
         }
+
         private fun decodePref(d: List<Char>): String {
             var p = ""
             for (i in 0..1) {
@@ -124,109 +270,167 @@ data class RailRecord(
             }
             return p
         }
+
+        /** Route names are GB2312 double-byte cells, so decode as GB18030
+         *  (superset of GB2312).  Kept from the Android port; the iOS app
+         *  currently falls back to UTF-8 here. */
         private fun decodeRoute(d: List<Char>): String {
-            val raw = mutableListOf<Int>()
+            val raw = mutableListOf<Byte>()
             for (m in 0..3) {
                 val k = 14 + 4 * m
                 if (k + 3 >= d.size) break
-                val hi = (nib(d[k]) shl 4) or nib(d[k + 1])
-                val lo = (nib(d[k + 2]) shl 4) or nib(d[k + 3])
-                if (hi == 0 || lo == 0) break
+                val hi = ((nib(d[k]) shl 4) or nib(d[k + 1])).toByte()
+                val lo = ((nib(d[k + 2]) shl 4) or nib(d[k + 3])).toByte()
+                if (hi.toInt() == 0 || lo.toInt() == 0) break
                 raw.add(hi); raw.add(lo)
             }
             val bytes = mutableListOf<Byte>()
             var i = 0
             while (i < raw.size) {
-                val hi = raw[i]
-                val lo = if (i + 1 < raw.size) raw[i + 1] else 0
+                val hi = raw[i].toInt() and 0xFF
+                val lo = if (i + 1 < raw.size) raw[i + 1].toInt() and 0xFF else 0
                 if (hi in 0xA1..0xF7 && lo in 0xA1..0xFE) {
                     i += 2
                     if (hi == 0xA1 && lo == 0xA1) continue
                     bytes.add(hi.toByte()); bytes.add(lo.toByte())
                 } else if (hi in 0x20..0x7E) {
-                    bytes.add(hi.toByte()); i++
+                    bytes.add(hi.toByte()); i += 1
                 } else {
                     bytes.add(0x3F); i += 2
                 }
             }
-            return try {
-                String(bytes.toByteArray(), Charset.forName("GB18030")).trim()
-            } catch (e: Exception) {
-                String(bytes.toByteArray(), Charsets.ISO_8859_1).trim()
-            }
+            return String(bytes.toByteArray(), Charset.forName("GB18030")).trim()
         }
 
-        fun lbj(raw: BleProtocol.RailRawRecord, rssi: Int = 0, nowMs: Long = System.currentTimeMillis()): RailRecord {
+        fun lbj(
+            raw: BleProtocol.RailRawRecord,
+            rssi: Int = 0,
+            nowMs: Long = System.currentTimeMillis()
+        ): RailRecord {
             val chars = raw.bcd.toList()
-            val det = hasDetail(raw.addr, chars.size)
-            val merged = det && chars.size >= DET_MERGED
-            val start = if (merged) chars.size - DET_NIB else 0
-            val d = chars.subList(start, chars.size)
-            val pref = if (det && d.size >= 4) decodePref(d) else ""
+            val len = chars.size
+            val addr = raw.addr
+            val known = isLbj(addr)
+            val merged = known && len >= DET_MERGED
+            val detailPage = known && addr >= 1234001u && len >= DET_MIN
+            val shortPage = known && addr <= 1234000u && len >= DET_MIN
+            val hasDetail = merged || detailPage
+            val hasShort = merged || shortPage
+
+            // 65-char merged report: first 15 = short half, last 50 = detail half.
+            val shortCells: List<Char> = if (merged) chars.subList(0, 15) else if (hasShort) chars else emptyList()
+            val detailCells: List<Char> = if (merged) chars.subList(len - DET_NIB, len) else if (hasDetail) chars else emptyList()
+            val pref = if (hasDetail && detailCells.size >= 4) decodePref(detailCells) else ""
 
             val r = RailRecord(
-                id = "lbj-${raw.addr}-${raw.functionBits}-${raw.bcd}-$nowMs",
+                id = "lbj-$addr-${raw.functionBits}-${raw.bcd}-$nowMs",
                 kind = Kind.LBJ, timeMs = nowMs, rssi = rssi,
                 trainNo = "--", direction = direction(raw.functionBits),
-                address = raw.addr, functionBits = raw.functionBits,
-                bcd = raw.bcd, hasDetail = det
+                address = addr, funcBits = raw.functionBits, bcd = raw.bcd
             )
-            if (chars.size < 15) return r
+            r.hasShort = hasShort
+            r.hasDetail = hasDetail
+            r.lastShortTime = if (hasShort) nowMs else null
+            r.lastDetailTime = if (hasDetail) nowMs else null
+            r.rawPages.add(raw.bcd)
 
-            if (det) {
-                r.routeName = if (d.size >= 30) decodeRoute(d) else ""
+            if (hasDetail) {
+                val d = detailCells
+                r.trainPrefix = pref
+                if (d.size >= 30) r.routeName = decodeRoute(d)
+                // Longitude is 3+2+1 = 6 digits and latitude 2+2+1 = 5 digits,
+                // but dmsToDeg() counts field separators too; hand it the full
+                // 9/8-char slices or both fixes silently fail to decode.
                 if (d.size >= 47) {
-                    r.longitude = dmsToDeg(d.subList(30, 36), 3, 'E')
-                    r.latitude = dmsToDeg(d.subList(39, 45), 2, 'N')
+                    r.longitude = dmsToDeg(d.subList(30, 39), 3, 'E')
+                    r.latitude = dmsToDeg(d.subList(39, 47), 2, 'N')
                 }
                 if (d.size >= 12 && bcdpad(d.subList(4, 12), 8)) {
                     r.registration = d.subList(4, 12).joinToString("")
-                    val code = digv(d.subList(4, 7), 3)
-                    r.model = MODELS[code] ?: "--"
+                    r.model = MODELS[digv(d.subList(4, 7), 3)] ?: "--"
                 }
             }
-            val digits = chars.take(6).filter { it != ' ' }.joinToString("")
-            if (digits.isNotEmpty()) r.trainNo = pref + digits
-            if (chars.size >= 9 && bcdpad(chars.subList(6, 9), 3)) {
-                r.speed = digv(chars.subList(6, 9), 3).toString()
+
+            if (hasShort) {
+                val sb = shortCells
+                val digits = sb.take(6).filter { it != ' ' && it != '?' }.joinToString("")
+                if (digits.isNotEmpty()) {
+                    r.trainKey = digits
+                    r.trainNumber = digits.toIntOrNull() ?: 0
+                }
+                if (sb.size >= 9 && bcdpad(sb.subList(6, 9), 3)) {
+                    r.speed = digv(sb.subList(6, 9), 3).toString()
+                }
+                if (sb.size >= 15 && bcdpad(sb.subList(10, 15), 5)) {
+                    val k = sb.subList(10, 15)
+                    r.km = k.take(4).joinToString("") + "." + k[4]
+                }
             }
-            if (chars.size >= 15 && bcdpad(chars.subList(10, 15), 5)) {
-                val k = chars.subList(10, 15)
-                r.km = k.take(4).joinToString("") + "." + k[4]
-            }
+            r.rebuildTrainNo()
             return r
         }
 
-        fun tdcs(raw: BleProtocol.RailRawRecord, rssi: Int = 0, nowMs: Long = System.currentTimeMillis()): RailRecord? {
+        fun tdcs(
+            raw: BleProtocol.RailRawRecord,
+            rssi: Int = 0,
+            nowMs: Long = System.currentTimeMillis()
+        ): RailRecord? {
             val f = raw.frame
             if (f.size < 45 || (f[0].toInt() and 0xFF) != 0x0C ||
                 (f[1].toInt() and 0xFF) != 43 || (f[10].toInt() and 0xFF) != 32) return null
             val p = 11
-            val cls = (p + 3..p + 6).joinToString("") { i ->
-                val c = f[i].toInt() and 0xFF
-                if (c in 0x20..0x7E) c.toChar().toString() else ""
-            }
-            val trainNo = (f[p + 7].toInt() and 0xFF) or
-                          ((f[p + 8].toInt() and 0xFF) shl 8) or
-                          ((f[p + 9].toInt() and 0xFF) shl 16)
-            val locoType = "%02X".format(f[p + 10])
-            val locoNo = (f[p + 12].toInt() and 0xFF) or ((f[p + 13].toInt() and 0xFF) shl 8)
-            val speed = ((f[p + 17].toInt() and 0xFF) or
-                         ((f[p + 18].toInt() and 0xFF) shl 8) or
-                         ((f[p + 19].toInt() and 0xFF) shl 16)) and 0x3FF
-            val st = f[p + 25].toInt() and 0xFF
-            val sec = f[p + 27].toInt() and 0xFF
-            return RailRecord(
-                id = "tdcs-$trainNo-$nowMs", kind = Kind.TDCS, timeMs = nowMs,
-                rssi = rssi,
-                trainNo = if (cls.isEmpty()) trainNo.toString() else cls + trainNo,
-                trainClass = cls, locoType = locoType, locoNo = locoNo,
-                speed = speed.toString(),
-                station = if (st in 0x20..0x7E) st.toChar().toString() else "",
-                section = if (sec in 0x20..0x7E) sec.toChar().toString() else "",
-                rawFrame = raw.frame.copyOf()
-            )
-        }
+            val u = { i: Int -> f[i].toInt() and 0xFF }
 
+            val cls = ((p + 3)..(p + 6)).joinToString("") { i ->
+                val c = u(i)
+                if (c in 0x20..0x7E) c.toChar().toString() else ""
+            }.trim()
+            val number = u(p + 7) or (u(p + 8) shl 8) or (u(p + 9) shl 16)
+            val speed = (u(p + 17) or (u(p + 18) shl 8) or (u(p + 19) shl 16)) and 0x3FF
+            val sigIdx = u(p) and 0x0F
+            val sigTypeIdx = u(p + 1) and 0x07
+            val crewIdx = u(p + 2) and 0x03
+
+            val r = RailRecord(
+                id = "tdcs-$number-$nowMs", kind = Kind.TDCS, timeMs = nowMs, rssi = rssi,
+                direction = "--", speed = speed.toString(), km = "-"
+            )
+            r.trainClass = cls
+            r.trainNumber = number
+            r.trainKey = number.toString()
+            val locoCode = u(p + 10)
+            r.locoType = "${MODELS[locoCode] ?: String.format(Locale.US, "%02X", locoCode)} ($locoCode)"
+            r.locoNo = u(p + 12) or (u(p + 13) shl 8)
+            r.weight = u(p + 20) or (u(p + 21) shl 8)
+            r.length10 = u(p + 22) or (u(p + 23) shl 8)
+            r.cars = u(p + 24)
+            r.sig = if (sigIdx < SIG_NAMES.size) SIG_NAMES[sigIdx] else "未知"
+            r.sigType = if (sigTypeIdx >= 2 && sigTypeIdx < SIG_NAMES.size) SIG_NAMES[sigTypeIdx] else "未知"
+            r.crew = if (crewIdx < CREW_NAMES.size) CREW_NAMES[crewIdx] else "--"
+            r.station = u(p + 25)
+            r.stationExt = u(p + 26)
+            r.section = u(p + 27)
+            r.routeCode = u(p + 28)
+            r.driver = (u(p + 29) or (u(p + 30) shl 8)).toString()
+            r.driverExt = u(p + 31)
+            r.testFrame = u(7) == 0xFF && u(8) == 0xFF && u(9) == 0xFF
+
+            // Same format as the TNC page's fmtKm(): -K123+045^ / K123+045v.
+            r.kmValid = !(u(p + 14) == 0xFF && u(p + 15) == 0xFF && u(p + 16) == 0xFF)
+            r.kmNeg = (u(p + 16) and 0x80) != 0
+            r.kmInc = (u(p + 16) and 0x40) != 0
+            r.kmAbs = u(p + 14) or (u(p + 15) shl 8) or ((u(p + 16) and 0x3F) shl 16)
+            r.kmPost = if (r.kmValid) {
+                val km = r.kmAbs / 1000
+                val rem = r.kmAbs % 1000
+                (if (r.kmNeg) "-" else "") + "K$km+" +
+                    String.format(Locale.US, "%03d", rem) + (if (r.kmInc) "^" else "v")
+            } else {
+                "----"
+            }
+            r.rawFrame = raw.frame.copyOf()
+            r.rebuildTrainNo()
+            return r
+        }
     }
 }

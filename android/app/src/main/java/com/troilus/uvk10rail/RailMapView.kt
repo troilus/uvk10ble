@@ -7,7 +7,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
 import android.os.AsyncTask
 import android.util.AttributeSet
@@ -35,7 +35,15 @@ class RailMapView @JvmOverloads constructor(
     private var trains: List<TrainTrack> = emptyList()
     private val tileCache = HashMap<String, Bitmap?>()
     private var tileFails = 0
-    private val fallback = tileFails >= 3
+    private val fallback get() = tileFails >= 3
+
+    /** Set from Compose when a located LBJ row is tapped. */
+    var onTrainSelected: ((String) -> Unit)? = null
+    /** Guards against re-centering on every recomposition. */
+    var appliedCenterSeq: Int = 0
+    private var selectedTrain: String? = null
+    private data class Hit(val x: Float, val y: Float, val trainNo: String)
+    private var hitTargets: List<Hit> = emptyList()
 
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(180, 30, 100, 220); strokeWidth = 5f; style = Paint.Style.STROKE
@@ -48,15 +56,28 @@ class RailMapView @JvmOverloads constructor(
     private val labelBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(190, 255, 255, 255)
     }
+    private val badgeFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE; style = Paint.Style.FILL
+    }
+    private val badgeStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(190, 190, 190); style = Paint.Style.STROKE; strokeWidth = 2f
+    }
+    private val badgeSelectedStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(46, 125, 50); style = Paint.Style.STROKE; strokeWidth = 3f
+    }
 
     data class Fix(val lat: Double, val lon: Double, val timeMs: Long)
     data class TrainTrack(val no: String, val fixes: List<Fix>)
 
     fun setTracks(tracks: List<TrainTrack>) {
+        val firstData = trains.isEmpty() && tracks.isNotEmpty()
         trains = tracks
-        val newest = tracks.flatMap { it.fixes }.maxByOrNull { it.timeMs }
-        if (newest != null) { centerLat = newest.lat; centerLon = newest.lon }
-        tileCache.clear()
+        // Only auto-center on first data.  Recompositions must not fight the
+        // user's pan/zoom or a recenter request from the list.
+        if (firstData) {
+            val newest = tracks.flatMap { it.fixes }.maxByOrNull { it.timeMs }
+            if (newest != null) { centerLat = newest.lat; centerLon = newest.lon }
+        }
         invalidate()
     }
 
@@ -126,9 +147,38 @@ class RailMapView @JvmOverloads constructor(
             }
         })
 
+    private val tapGesture = GestureDetector(context,
+        object : GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                val hit = hitTargets.minByOrNull {
+                    (it.x - e.x) * (it.x - e.x) + (it.y - e.y) * (it.y - e.y)
+                } ?: return false
+                if ((hit.x - e.x) * (hit.x - e.x) + (hit.y - e.y) * (hit.y - e.y) > 40f * 40f) {
+                    return false
+                }
+                selectedTrain = hit.trainNo
+                onTrainSelected?.invoke(hit.trainNo)
+                invalidate()
+                return true
+            }
+        })
+
+    /** Recenter to a ~0.4 degree span, matching the iOS RAIL map. */
+    fun setCenter(lat: Double, lon: Double) {
+        if (width > 0) {
+            zoom = (log2(360.0 / 0.4 * width / tile.toDouble())).roundToInt().coerceIn(3, 17)
+        }
+        centerLat = lat
+        centerLon = lon
+        invalidate()
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        scaleGesture.onTouchEvent(e); scrollGesture.onTouchEvent(e); return true
+        scaleGesture.onTouchEvent(e)
+        scrollGesture.onTouchEvent(e)
+        tapGesture.onTouchEvent(e)
+        return true
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -173,6 +223,7 @@ class RailMapView @JvmOverloads constructor(
     }
 
     private fun drawTracks(canvas: Canvas) {
+        val hits = mutableListOf<Hit>()
         for (track in trains) {
             if (track.fixes.isEmpty()) continue
             val pts = track.fixes.map { fix ->
@@ -191,11 +242,26 @@ class RailMapView @JvmOverloads constructor(
                     if (i == newestIdx) 10f else 6f,
                     if (i == newestIdx) newestPaint else dotPaint)
             }
+
+            // White rounded badge with the train number, like the iOS map.
             val p = pts[newestIdx]
-            canvas.drawRect(p.first + 8, p.second - 18,
-                p.first + 8 + labelPaint.measureText(track.no) + 8, p.second + 8, labelBg)
-            canvas.drawText(track.no, p.first + 12, p.second + 2, labelPaint)
+            val text = track.no
+            val tw = labelPaint.measureText(text)
+            val left = p.first - tw / 2 - 14f
+            val right = p.first + tw / 2 + 14f
+            val top = p.second - 34f
+            val bottom = p.second - 6f
+            val rect = RectF(left, top, right, bottom)
+            canvas.drawRoundRect(rect, 10f, 10f, badgeFill)
+            canvas.drawRoundRect(rect, 10f, 10f,
+                if (selectedTrain == track.no) badgeSelectedStroke else badgeStroke)
+            canvas.drawText(text,
+                p.first - tw / 2,
+                (top + bottom) / 2 - (labelPaint.descent() + labelPaint.ascent()) / 2,
+                labelPaint)
+            hits.add(Hit(p.first, (top + bottom) / 2, track.no))
         }
+        hitTargets = hits
     }
 
     fun tileLoaded(key: String, bmp: Bitmap?) {
