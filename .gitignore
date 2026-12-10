@@ -35,3 +35,8 @@ android/build/
 android/.idea/
 *.apk
 !android/app/build/outputs/**/*.apk
+
+# Python caches
+__pycache__/
+*.pyc
+
