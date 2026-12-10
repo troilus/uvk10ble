@@ -32,6 +32,8 @@ data class RailRecord(
     var lastDetailTime: Long? = null,
     var rawPages: MutableList<String> = mutableListOf(),
     var hits: Int = 1,
+    /** 0 = report-grade, 1 = low quality, 2 = raw-only (app-side gate). */
+    var quality: Int = 0,
 
     // LBJ detail
     var address: UInt = 0u,
@@ -76,6 +78,18 @@ data class RailRecord(
                 if (trainClass.isEmpty()) trainNo else trainClass, trainNumber)
         }
 
+    /** Raw BCD blocks for the card footer.  A 65-char merged page is split
+     *  into short (first 15) + detail (last 50); separate pages stay whole. */
+    val rawBlocks: List<String>
+        get() = when {
+            rawPages.size >= 2 -> rawPages
+            rawPages.size == 1 && rawPages[0].length >= 65 -> {
+                val s = rawPages[0]
+                listOf(s.substring(0, 15), s.substring(s.length - 50))
+            }
+            else -> rawPages
+        }
+
     /** TNC-style 车次 field: 7-digit zero padding (0000846). */
     val paddedTrainNumber: String
         get() = String.format(Locale.US, "%07d", trainNumber)
@@ -114,6 +128,7 @@ data class RailRecord(
         if (other.timeMs > timeMs) timeMs = other.timeMs
         rssi = other.rssi
         hits += other.hits
+        quality = maxOf(quality, other.quality)
         for (page in other.rawPages) if (!rawPages.contains(page)) rawPages.add(page)
         if (rawPages.size > 20) {
             rawPages = rawPages.takeLast(20).toMutableList()
@@ -333,6 +348,14 @@ data class RailRecord(
             r.lastShortTime = if (hasShort) nowMs else null
             r.lastDetailTime = if (hasDetail) nowMs else null
             r.rawPages.add(raw.bcd)
+
+            // App-side mirror of the firmware report gate: low quality when
+            // more than half the cells are '?', raw-only if neither half is
+            // present.  A short block with number+speed intact stays grade 0.
+            val lost = chars.count { it == '?' }
+            val low = 2 * lost > chars.size && !(
+                chars.size >= 15 && hasShort && chars.take(9).count { it == '?' } <= 2)
+            r.quality = if (!hasShort && !hasDetail) 2 else if (low) 1 else 0
 
             if (hasDetail) {
                 val d = detailCells

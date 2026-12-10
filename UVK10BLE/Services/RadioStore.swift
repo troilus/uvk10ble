@@ -482,8 +482,6 @@ final class RadioStore: ObservableObject {
                 rec = nil
             }
             guard let rec else { continue }
-            // Short LBJ status pages (< 15 chars) carry no report fields.
-            guard rec.kind != .lbj || rec.hasShort || rec.hasDetail else { continue }
             if upsertRailRecord(rec) { changed = true }
         }
         if changed {

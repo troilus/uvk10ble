@@ -287,6 +287,11 @@ struct RailTabView: View {
                       systemImage: rec.kind == .lbj ? "train.side.front.car" : "waveform.path.ecg")
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(rec.kind == .lbj ? .blue : .purple)
+                if rec.quality == 1 {
+                    Text("低质量").font(.caption2.weight(.semibold)).foregroundColor(.orange)
+                } else if rec.quality == 2 {
+                    Text("仅原始").font(.caption2.weight(.semibold)).foregroundColor(.orange)
+                }
                 Spacer(minLength: 4)
                 Text(RailNativeMapView.timeText(rec.time))
                     .font(.caption2.monospacedDigit()).foregroundColor(.secondary)
@@ -302,6 +307,9 @@ struct RailTabView: View {
                 }
                 if !rec.trainType.isEmpty {
                     Text(rec.trainType).font(.subheadline.weight(.semibold)).foregroundColor(.secondary)
+                }
+                if rec.speed != "-" {
+                    Text("\(rec.speed) km/h").font(.subheadline.weight(.semibold)).foregroundColor(.secondary)
                 }
                 if rec.kind == .lbj && rec.latitude != nil && rec.longitude != nil {
                     Image(systemName: "location.fill")
@@ -320,6 +328,17 @@ struct RailTabView: View {
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
+                    }
+                }
+            }
+            if !rec.rawBlocks.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("原始").font(.caption2).foregroundColor(.secondary)
+                    ForEach(rec.rawBlocks, id: \.self) { page in
+                        Text(page)
+                            .font(.caption2.monospaced())
+                            .foregroundColor(.secondary)
+                            .textSelection(.enabled)
                     }
                 }
             }
@@ -349,7 +368,8 @@ struct RailTabView: View {
             RailField(key: "车型", value: rec.model), RailField(key: "车号", value: rec.registration.isEmpty ? "--" : rec.registration),
             RailField(key: "线路", value: rec.routeName.isEmpty ? "--" : rec.routeName),
             RailField(key: "公里标", value: rec.km),
-            RailField(key: "报文", value: rec.hasDetail ? "详情" : (rec.hasShort ? "短报文" : "--")),
+            RailField(key: "报文", value: rec.hasDetail && rec.hasShort ? "短报文+详情" :
+                        (rec.hasDetail ? "详情" : (rec.hasShort ? "短报文" : "--"))),
         ]
     }
 

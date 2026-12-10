@@ -54,8 +54,6 @@ class RailRepository(private val context: Context) {
                 2 -> RailRecord.tdcs(raw, rssi = body.rssi)
                 else -> null
             } ?: continue
-            // Short LBJ status pages (< 15 chars) carry no report fields.
-            if (rec.kind == RailRecord.Kind.LBJ && !rec.hasShort && !rec.hasDetail) continue
             if (upsert(rec)) changed = true
         }
         if (changed) {
@@ -165,6 +163,7 @@ class RailRepository(private val context: Context) {
                 for (page in r.rawPages) pages.put(page)
                 o.put("rawPages", pages)
                 o.put("hits", r.hits)
+                o.put("quality", r.quality)
                 o.put("address", r.address.toLong()); o.put("funcBits", r.funcBits)
                 o.put("bcd", r.bcd)
                 r.latitude?.let { o.put("latitude", it) }
@@ -223,6 +222,7 @@ class RailRepository(private val context: Context) {
                     lastDetailTime = if (o.has("lastDetailTime")) o.getLong("lastDetailTime") else null,
                     rawPages = pages,
                     hits = o.optInt("hits", 1),
+                    quality = o.optInt("quality", 0),
                     address = o.optLong("address", 0).toUInt(),
                     funcBits = o.optInt("funcBits"), bcd = o.optString("bcd", ""),
                     latitude = if (o.has("latitude")) o.getDouble("latitude") else null,

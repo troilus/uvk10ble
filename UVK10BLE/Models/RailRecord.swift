@@ -34,6 +34,9 @@ struct RailRecord: Identifiable, Codable, Hashable {
     var lastDetailTime: Date? = nil
     var rawPages: [String] = []
     var hits: Int = 1
+    /// 0 = report-grade, 1 = low quality (many '?'), 2 = raw-only page.
+    /// Computed by the app from the raw BCD; the firmware does not send it.
+    var quality: UInt8 = 0
 
     // LBJ detail (from the 50-char detail block)
     var address: UInt32 = 0
@@ -208,6 +211,18 @@ struct RailRecord: Identifiable, Codable, Hashable {
         }
     }
 
+    /// Raw BCD blocks for the card footer.  A merged 65-char page is split
+    /// into its short half (first 15) and detail half (last 50); separately
+    /// received short/detail pages stay as two complete blocks.
+    var rawBlocks: [String] {
+        if rawPages.count >= 2 { return rawPages }
+        if let page = rawPages.first, page.count >= 65 {
+            let c = Array(page)
+            return [String(c[0..<15]), String(c[(c.count - 50)...])]
+        }
+        return rawPages
+    }
+
     /// TNC-style 车次 field: 7-digit zero padding (0000846).
     var paddedTrainNumber: String { String(format: "%07d", trainNumber) }
 
@@ -253,6 +268,7 @@ struct RailRecord: Identifiable, Codable, Hashable {
         if other.time > time { time = other.time }
         rssi = other.rssi
         hits += other.hits
+        quality = max(quality, other.quality)
         for page in other.rawPages where !rawPages.contains(page) { rawPages.append(page) }
         if rawPages.count > 20 { rawPages = Array(rawPages.suffix(20)) }
 
@@ -349,6 +365,16 @@ struct RailRecord: Identifiable, Codable, Hashable {
         r.lastShortTime = hasShort ? now : nil
         r.lastDetailTime = hasDetail ? now : nil
         r.rawPages = [raw.bcd]
+
+        // App-side mirror of the firmware's report gate: a page with more
+        // than half its cells lost is low quality; a page that is neither a
+        // short nor a detail block is raw-only.  A short block whose train
+        // number and speed survived is still treated as report-grade.
+        let lost = chars.filter { $0 == "?" }.count
+        let lowQuality = 2 * lost > chars.count && !(
+            chars.count >= 15 && hasShort &&
+            chars.prefix(9).filter { $0 == "?" }.count <= 2)
+        r.quality = (!hasShort && !hasDetail) ? 2 : (lowQuality ? 1 : 0)
 
         if hasDetail {
             let d = detailCells

@@ -228,7 +228,8 @@ private fun railFields(rec: RailRecord): List<RailField> {
         RailField("车号", rec.registration.ifEmpty { "--" }),
         RailField("线路", rec.routeName.ifEmpty { "--" }),
         RailField("公里标", rec.km),
-        RailField("报文", if (rec.hasDetail) "详情" else if (rec.hasShort) "短报文" else "--")
+        RailField("报文", if (rec.hasDetail && rec.hasShort) "短报文+详情"
+        else if (rec.hasDetail) "详情" else if (rec.hasShort) "短报文" else "--")
     )
 }
 
@@ -274,6 +275,15 @@ fun RailListSub(records: List<RailRecord>, onClear: () -> Unit, onJumpToMap: (Ra
                                         else Color(0xFF6A1B9A),
                                 style = MaterialTheme.typography.bodyMedium
                             )
+                            if (r.quality == 1) {
+                                Spacer(Modifier.width(6.dp))
+                                Text("低质量", color = Color(0xFFFF8F00),
+                                    style = MaterialTheme.typography.bodySmall)
+                            } else if (r.quality == 2) {
+                                Spacer(Modifier.width(6.dp))
+                                Text("仅原始", color = Color(0xFFFF8F00),
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
                             Spacer(Modifier.weight(1f))
                             Text(java.text.SimpleDateFormat("HH:mm:ss", Locale.getDefault())
                                 .format(java.util.Date(r.timeMs)),
@@ -297,6 +307,11 @@ fun RailListSub(records: List<RailRecord>, onClear: () -> Unit, onJumpToMap: (Ra
                                 Text(r.trainType, color = MaterialTheme.colorScheme.outline,
                                     style = MaterialTheme.typography.bodyMedium)
                             }
+                            if (r.speed != "-") {
+                                Spacer(Modifier.width(6.dp))
+                                Text("${r.speed} km/h", color = MaterialTheme.colorScheme.outline,
+                                    style = MaterialTheme.typography.bodyMedium)
+                            }
                             if (located) {
                                 Spacer(Modifier.width(6.dp))
                                 Text("●", color = Color(0xFF2E7D32),
@@ -312,6 +327,16 @@ fun RailListSub(records: List<RailRecord>, onClear: () -> Unit, onJumpToMap: (Ra
                             Spacer(Modifier.width(8.dp))
                             Column(Modifier.weight(1f)) {
                                 fields.drop(mid).forEach { RailFieldRow(it) }
+                            }
+                        }
+                        if (r.rawBlocks.isNotEmpty()) {
+                            Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                                Text("原始", color = MaterialTheme.colorScheme.outline,
+                                    style = MaterialTheme.typography.bodySmall)
+                                r.rawBlocks.forEach { page ->
+                                    Text(page, style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.outline)
+                                }
                             }
                         }
                     }
