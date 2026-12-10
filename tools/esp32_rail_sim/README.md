@@ -8,22 +8,25 @@ today (the app does the short/detail merge itself).
 
 | Path | Toolchain | Status |
 |---|---|---|
-| **`micropython/main.py`** | MicroPython v1.29.0 + esptool + mpremote | **current, flashed to COM3** |
+| **`micropython/main.py`** | MicroPython v1.25.0 + esptool + mpremote | **current, flashed to COM3** |
 | `esp32_rail_sim.ino` | Arduino IDE + esp32 core + NimBLE-Arduino | kept as reference; needs ~380 MB toolchain |
 
-MicroPython is the practical choice here: the firmware is 1.79 MB and
-`ESP32_GENERIC-20260824-v1.29.0.bin` flashes in under a minute, while the
-Arduino core needs a 380 MB Xtensa/RISC-V toolchain that kept timing out over
-the proxy.
+MicroPython is the practical choice here: the firmware is 1.7 MB and flashes
+in under a minute, while the Arduino core needs a 380 MB Xtensa/RISC-V
+toolchain that kept timing out over the proxy.
+
+**Use v1.25.0, not v1.29.0.** Both work at the GATT level, but v1.29.0's
+`gap_advertise` ignored our adv data in testing; v1.25.0 advertises correctly.
 
 ## Flashed setup (this machine)
 
-- Board: ESP32 with CH340 on **COM3** (MAC `38:3e:51:d4:b8:64`)
-- Firmware: `C:\Users\wangli\AppData\Local\Temp\opencode\micropython\ESP32_GENERIC-v1.29.0.bin`
+- Board: ESP32 with CH340 on **COM3** (MAC `38:3e:51:d4:b8:64`, BLE addr
+  `38:3E:51:D4:B8:66`)
+- Firmware: `C:\Users\wangli\AppData\Local\Temp\opencode\micropython\ESP32_GENERIC-20250415-v1.25.0.bin`
 
 ```powershell
 python -m esptool --port COM3 erase_flash
-python -m esptool --port COM3 --baud 460800 write_flash 0x1000 ESP32_GENERIC-v1.29.0.bin
+python -m esptool --port COM3 --baud 460800 write_flash 0x1000 ESP32_GENERIC-20250415-v1.25.0.bin
 cd D:\新建文件夹\uvk10ble\tools\esp32_rail_sim\micropython
 python -m mpremote connect COM3 fs cp main.py :main.py
 python -m mpremote connect COM3 fs cp cases.py :cases.py

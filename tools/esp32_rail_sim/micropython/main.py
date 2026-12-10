@@ -136,7 +136,7 @@ def irq(event, data):
     elif event == _IRQ_CENTRAL_DISCONNECT:
         conn_handle = None
         rx_buf = bytearray()
-        ble.gap_advertise(100000, adv_data=ADV_DATA)
+        ble.gap_advertise(100000, ADV_DATA, resp_data=SCAN_RSP)
         log("phone disconnected, advertising")
     elif event == _IRQ_GATTS_WRITE:
         rx_buf.extend(ble.gatts_read(write_handle))
@@ -145,10 +145,13 @@ def irq(event, data):
 
 ble.irq(irq)
 
-ADV_DATA = (b"\x02\x01\x06"                 # LE general discoverable
+# AD structures are [length][type][payload...].  "UV-K10-SIM" is 10 chars,
+# so the name structure is length=11 (0x0b), type=0x09 (complete local name).
+ADV_DATA = (b"\x02\x01\x06"                 # flags: LE general discoverable
             b"\x03\x03\x12\xff"             # 16-bit service UUID 0xFF12
-            b"\x09UV-K10-SIM")              # complete local name
-ble.gap_advertise(100000, adv_data=ADV_DATA)
+            b"\x0b\x09UV-K10-SIM")          # complete local name
+SCAN_RSP = b"\x0b\x09UV-K10-SIM"
+ble.gap_advertise(100000, ADV_DATA, resp_data=SCAN_RSP)
 log("advertising UV-K10-SIM")
 
 while True:

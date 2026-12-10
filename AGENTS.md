@@ -49,15 +49,21 @@
 ## 测试
 
 - `tools/esp32_rail_sim/`：ESP32 伪装 UV-K10。
-  **`micropython/main.py` 是当前方案**（MicroPython v1.29.0，1.79 MB 固件，
+  **`micropython/main.py` 是当前方案**（MicroPython **v1.25.0**，1.7 MB 固件，
   已烧到 COM3）；`esp32_rail_sim.ino` 是 Arduino/NimBLE 备选，需要 380 MB
   toolchain，代理下反复超时，别走那条。
+  - **v1.29.0 的 `gap_advertise` 实测把 adv_data 丢了**（PC 扫到设备但无
+    name/UUID），换回 v1.25.0 才正常。
+  - **广播 AD 结构坑**：名字必须写成 `\x0b\x09UV-K10-SIM`
+    （长度=1+10=11，type=0x09）。之前写成 `\x09UV-K10-SIM`，`\x09` 被当成
+    长度、`U`(0x55) 被当成 type，手机只读到 manufacturer data，看不到名字。
+  - 验证工具：`pip install bleak`，扫到 `UV-K10-SIM` + `0000ff12-...` 即成功。
   `cases.json` 定义 LBJ 短/详情/合并 + TDCS 测试页，`mkframe.py` 同时生成
   `frames.h`（Arduino）和 `cases.py`（MicroPython）。改完必须重跑
   `python mkframe.py`，再用 mpremote 把 `cases.py` 推上板。
-- 测试板 CH340 在 **COM3**（MAC `38:3e:51:d4:b8:64`）。
-  MicroPython v1.29.0 的 `ble.config(gap_name/rxbuf)` 会报
-  `ValueError: unknown config param`，设备名要写进 adv data。
+- 测试板 CH340 在 **COM3**（MAC `38:3e:51:d4:b8:64`，BLE 地址 `...:66`）。
+  MicroPython 的 `ble.config(gap_name/rxbuf)` 会报
+  `ValueError: unknown config param`，设备名必须写进 adv data 的 AD 结构。
 - iOS 构建只能走 GitHub Actions `build-ipa.yml`（`macos-latest`，
   `macos-15` 曾反复排队超时），产物 unsigned IPA，用 Sideloadly/AltStore 签名。
   **`build-ipa.yml` 只有 `workflow_dispatch`，push 不会自动编译**：
