@@ -44,7 +44,10 @@ def detail_block(d: dict) -> str:
     ident = (d.get("modelCode", "000") + d.get("locoNo", "00000"))[:8].ljust(8, "0")
     route_bytes = d.get("route", "").encode("gb2312", errors="replace")[:6]
     route_bytes = route_bytes.ljust(6, b"\xA1")        # 3 GB2312 chars + A1A1 pad
-    route = "".join(f"{(b >> 4) & 0xF:X}{b & 0xF:X}" for b in route_bytes).ljust(16, "0")
+    # The LBJ BCD alphabet encodes 10..15 as "*U -)(", not "A".."F".
+    # Using %X here produced illegal BCD cells, so iOS/Android saw a
+    # corrupted route field even before the UTF-8/GB2312 decoding issue.
+    route = "".join(NIB[(b >> 4) & 0xF] + NIB[b & 0xF] for b in route_bytes).ljust(16, "0")
     lon = (d.get("lon", "000000000") + "0" * 9)[:9]
     lat = (d.get("lat", "00000000") + "0" * 8)[:8]
     return pre + ident + "  " + route + lon + lat + "   "   # 4+8+2+16+9+8+3 = 50

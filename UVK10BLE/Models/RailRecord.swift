@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 /// A decoded railway page received from the UV-K10 Pro LBJ firmware.
 ///
@@ -155,7 +156,15 @@ struct RailRecord: Identifiable, Codable, Hashable {
                 bytes.append(0x3F); i += 2
             }
         }
-        return String(bytes: bytes, encoding: .utf8)?
+        // The route field carries GB2312 double-byte characters; UTF-8 can
+        // never decode those bytes (the old fallback produced U+FFFD and the
+        // 线路 row looked empty).  GB18030 is a superset of GB2312 and also
+        // decodes the plain-ASCII pinyin-initial pages.
+        let gb18030 = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingGB_18030_2000))
+        return String(bytes: bytes, encoding: gb18030)?
+            .trimmingCharacters(in: .whitespaces) ??
+            String(bytes: bytes, encoding: .utf8)?
             .trimmingCharacters(in: .whitespaces) ??
             String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespaces)
     }
