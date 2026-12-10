@@ -54,5 +54,13 @@
 - 测试板 CH340 在 **COM3**。
 - iOS 构建只能走 GitHub Actions `build-ipa.yml`（`macos-latest`，
   `macos-15` 曾反复排队超时），产物 unsigned IPA，用 Sideloadly/AltStore 签名。
+  **`build-ipa.yml` 只有 `workflow_dispatch`，push 不会自动编译**：
+  推完必须 POST `/repos/troilus/uvk10ble/actions/workflows/build-ipa.yml/dispatches`
+  （`{"ref":"main"}`）触发，然后从 run 的 `UVK10BLE-unsigned-ipa` artifact 取 IPA。
+  本轮产物：`D:\新建文件夹\UVK10BLE-artifact\UVK10BLE-1.0.0-4-unsigned.ipa`。
+- Windows 上 GitHub API / 大文件下载走 `socks5h://127.0.0.1:10810` 代理；
+  arduino-cli 内置下载器对 GitHub Releases 大文件会超时，改用
+  `curl.exe -L -C - --proxy socks5h://127.0.0.1:10810` 断点续传到
+  `%LOCALAPPDATA%\Arduino15\staging\packages\` 再装核心。
 - Android APK 签名 keystore `D:\新建文件夹\uvk10rail.jks`，alias `uvk10rail`，
   密码 `uvk10rail2026`；CI 用 apksigner v2+v3。
