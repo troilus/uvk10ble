@@ -31,6 +31,10 @@
   经纬度切片用 `d[30..<39]` / `d[39..<47]`（不是 6/5 字符），否则定位解不出。
   地图白色圆角车次徽标、列表两列字段网格、定位 LBJ 点击跳地图居中也都对齐 iOS。
   iOS 的 `RailDetailView.swift` 当前没有被引用，Android 没有新增 iOS 不存在的详情页。
+- **线路名是 GB2312 字节**：`RailRecord.swift` 的 `decodeRoute()` 必须按 GB18030
+  （`CFStringEncodings.GB_18030_2000` → `String.Encoding`）解码；旧代码用 `.utf8`
+  会得到 U+FFFD，表现为「线路」栏空白。模拟器的 `mkframe.py` 也必须把 4-bit
+  用 BCD 字母表 `0123456789*U -)(` 编码，不能用 `%X`（`A`–`F` 不是合法 BCD 字符）。
 
 ## RAIL 合并规则（照 K1 `lbj_dual.c`）
 
