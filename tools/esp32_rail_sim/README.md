@@ -73,6 +73,18 @@ Rail body: `[Len][Drops][Mode][Rssi(int8)][type][plen][payload]...`
     `len >= 65` = merged page (first 15 short + last 50 detail)
 - TDCS payload: the raw 45-byte A-class frame (`f[0]=0x0C, f[1]=43, f[10]=32`)
 
+## Manual TX panel (PC)
+
+```powershell
+python tools/esp32_rail_sim/send_tool.py
+```
+
+Tkinter window with LBJ / TDCS tabs, presets loaded from `cases.json`, and
+单次发射 / 连续发射(4s) / 停止 / 存为预设 buttons.  It builds the raw record
+with `mkframe.record_bytes()` and sends `#PUSH <hex>\n` over COM3.  The ESP32
+`main.py` parses that line with `uselect.select([sys.stdin])` and notifies the
+phone as a `0x0744` push.  Verified by serial echo: `[SIM] serial push 26 bytes`.
+
 ## Expected app result
 
 1. Connect to `UV-K10-SIM` in the app; handshake shows firmware `8.01.52`.

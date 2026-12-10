@@ -58,6 +58,14 @@
     （长度=1+10=11，type=0x09）。之前写成 `\x09UV-K10-SIM`，`\x09` 被当成
     长度、`U`(0x55) 被当成 type，手机只读到 manufacturer data，看不到名字。
   - 验证工具：`pip install bleak`，扫到 `UV-K10-SIM` + `0000ff12-...` 即成功。
+- PC 手动发射：`python tools/esp32_rail_sim/send_tool.py`（Tkinter，COM3），
+  填参数点「单次发射」/「连续发射」；它发 `#PUSH <hex>` 串口行给 ESP32，
+  `main.py` 用 `uselect.select([sys.stdin])` 解析后转成 `0x0744` 通知。
+- TDCS 字段对照 TNC：`station/section/route` 是**原始数值代码**不是 ASCII；
+  公里标格式 `K123+045^` / `-K123+045v`（含 kmValid/kmNeg/kmInc）；
+  `locoType` 走机型表显示 `8G (201)`。
+- 90001–91998 / 93001–94998 在 `RadioStore` 入口**硬屏蔽**：固件
+  `RX_EVENT_*` 推送发生在 `ENABLE_LBJ_HIDE9` 判断之前，所以 App 必须自己丢。
   `cases.json` 定义 LBJ 短/详情/合并 + TDCS 测试页，`mkframe.py` 同时生成
   `frames.h`（Arduino）和 `cases.py`（MicroPython）。改完必须重跑
   `python mkframe.py`，再用 mpremote 把 `cases.py` 推上板。
