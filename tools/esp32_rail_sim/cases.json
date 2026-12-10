@@ -49,14 +49,18 @@
       "locoType": 199,
       "locoNo": 1234,
       "km": 1234,
+      "kmNeg": false,
+      "kmInc": true,
       "speed": 87,
       "weight": 3000,
       "length10": 120,
       "cars": 12,
       "station": 65,
+      "stationExt": 66,
       "section": 67,
       "route": 68,
-      "driver": 123
+      "driver": 123,
+      "driverExt": 0
     }
   ]
 }

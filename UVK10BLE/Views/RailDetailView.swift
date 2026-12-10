@@ -71,20 +71,20 @@ struct RailDetailView: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     Text(title)
-                        .font(.caption.weight(.bold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundColor(rec.kind == .lbj ? .blue : .purple)
                     if rec.kind == .lbj && rec.direction != "--" {
                         Text(rec.direction)
-                            .font(.caption2.weight(.semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundColor(.secondary)
                     }
                     if rec.testFrame { Text("TEST").font(.caption2).foregroundColor(.orange) }
                 }
                 Text(rec.displayTrain)
-                    .font(.title2.bold().monospaced())
+                    .font(.subheadline.weight(.semibold).monospaced())
                 if !rec.trainType.isEmpty {
                     Text(rec.trainType)
-                        .font(.subheadline)
+                        .font(.subheadline.weight(.semibold))
                         .foregroundColor(.secondary)
                 }
             }
@@ -118,17 +118,19 @@ struct RailDetailView: View {
             row("信号类型", rec.sigType)
             row("本务/补机", rec.crew)
             row("车次种类", rec.trainClass.isEmpty ? "--" : rec.trainClass)
-            row("车次", String(rec.trainNumber))
+            row("车次", rec.paddedTrainNumber)
             row("车型", rec.locoType)
             row("机车号", rec.locoNo > 0 ? String(rec.locoNo) : "--")
             row("公里标", rec.kmPost)
             row("总重", rec.weight > 0 ? "\(rec.weight) t" : "--")
             row("计长", rec.length10 > 0 ? String(format: "%.1f", Double(rec.length10) / 10.0) : "--")
             row("辆数", rec.cars > 0 ? String(rec.cars) : "--")
-            row("车站", rec.station.isEmpty ? "--" : rec.station)
-            row("区间", rec.section.isEmpty ? "--" : rec.section)
-            row("线路", rec.lineName.isEmpty ? "--" : rec.lineName)
-            row("司机", rec.driver == "0" ? "--" : rec.driver)
+            row("车站", "\(rec.station)\(rec.stationExt > 0 ? " / ext \(rec.stationExt)" : "")")
+            row("区间", String(rec.section))
+            row("线路", String(rec.routeCode))
+            row("司机", rec.driver == "0" ? "--" :
+                "\(rec.driver)\(rec.driverExt > 0 ? " / ext \(rec.driverExt)" : "")")
+            row("状态", "\(rec.testFrame ? "TEST" : "ok") / CRC ok")
         } else {
             row("车次前缀", rec.trainPrefix.isEmpty ? "--" : rec.trainPrefix)
             row("方向", rec.direction)

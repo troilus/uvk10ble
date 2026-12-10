@@ -444,6 +444,24 @@ final class RadioStore: ObservableObject {
         ingestRailFrame(frame)
     }
 
+    private static func isBlockedTrainNumber(_ n: Int) -> Bool {
+        (n >= 90001 && n <= 91998) || (n >= 93001 && n <= 94998)
+    }
+
+    private static func isBlockedRailTrain(_ raw: K10Protocol.RailRawRecord) -> Bool {
+        if raw.type == 1 {
+            let digits = String(raw.bcd.prefix(6).filter { $0 >= "0" && $0 <= "9" })
+            guard let n = Int(digits) else { return false }
+            return isBlockedTrainNumber(n)
+        }
+        if raw.type == 2, raw.frame.count >= 21 {
+            let f = [UInt8](raw.frame)
+            let n = Int(f[18]) | (Int(f[19]) << 8) | (Int(f[20]) << 16)
+            return isBlockedTrainNumber(n)
+        }
+        return false
+    }
+
     /// Parse a 0x0744/0x0741 frame body into records and fold each page into
     /// its per-train entry (K1 `lbj_dual.c` merge rules), then cap the list.
     private func ingestRailFrame(_ frame: K10Protocol.DecodedFrame) {
@@ -451,6 +469,10 @@ final class RadioStore: ObservableObject {
         let now = Date()
         var changed = false
         for raw in parsed.records {
+            // Military train-number blocks are dropped here, before any
+            // record is built, stored or shown.  The firmware pushes raw
+            // pages before its own optional HIDE9 gate, so this is required.
+            if Self.isBlockedRailTrain(raw) { continue }
             let rec: RailRecord?
             if raw.type == 1 {
                 rec = RailRecord.lbj(raw, rssi: parsed.rssi, now: now)

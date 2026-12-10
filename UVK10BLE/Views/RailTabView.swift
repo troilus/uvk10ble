@@ -33,6 +33,12 @@ private struct RailMapCenter: Equatable {
     let lon: Double
 }
 
+private struct RailField: Identifiable {
+    let key: String
+    let value: String
+    var id: String { key }
+}
+
 private struct RailNativeMapView: UIViewRepresentable {
     let trains: [RailTrainFix]
     let revision: Int
@@ -47,7 +53,7 @@ private struct RailNativeMapView: UIViewRepresentable {
         map.showsUserLocation = true
         map.pointOfInterestFilter = .excludingAll
         map.isRotateEnabled = false
-        map.register(MKMarkerAnnotationView.self, forAnnotationViewWithReuseIdentifier: "RailTrain")
+        map.register(MKAnnotationView.self, forAnnotationViewWithReuseIdentifier: "RailTrain")
         // APRS-style close-in view instead of the old 200 km one-shot region.
         let center = ChinaGeo.wgs2gcj(CLLocationCoordinate2D(latitude: 35, longitude: 105))
         map.setRegion(MKCoordinateRegion(center: center, span: MKCoordinateSpan(latitudeDelta: 0.4, longitudeDelta: 0.4)), animated: false)
@@ -129,6 +135,21 @@ private struct RailNativeMapView: UIViewRepresentable {
         return f.string(from: d)
     }
 
+    /// White marker: 🚄 on top, train number below, both always visible.
+    static func trainImage(trainNo: String) -> UIImage {
+        let size = CGSize(width: 110, height: 46)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { _ in
+            NSString(string: "🚄").draw(at: CGPoint(x: 39, y: 0),
+                withAttributes: [.font: UIFont.systemFont(ofSize: 26)])
+            NSString(string: trainNo).draw(at: CGPoint(x: 0, y: 27),
+                withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 12, weight: .semibold),
+                    .foregroundColor: UIColor.label,
+                ])
+        }
+    }
+
     final class Coordinator: NSObject, MKMapViewDelegate {
         var parent: RailNativeMapView
         var userMoved = false
@@ -143,11 +164,11 @@ private struct RailNativeMapView: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
             guard let train = annotation as? RailTrainAnnotation else { return nil }
-            let v = mapView.dequeueReusableAnnotationView(withIdentifier: "RailTrain") as? MKMarkerAnnotationView
-                ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: "RailTrain")
+            let v = mapView.dequeueReusableAnnotationView(withIdentifier: "RailTrain")
+                ?? MKAnnotationView(annotation: annotation, reuseIdentifier: "RailTrain")
             v.annotation = annotation
-            v.markerTintColor = .systemRed
-            v.glyphText = "列"
+            v.image = Self.trainImage(trainNo: train.trainNo)
+            v.centerOffset = CGPoint(x: 0, y: -14)
             v.canShowCallout = true
             return v
         }
@@ -246,43 +267,69 @@ struct RailTabView: View {
 
     @ViewBuilder
     private func railRow(_ rec: RailRecord) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
                 Label(rec.kind == .lbj ? "列车预警" : "车次号校核",
                       systemImage: rec.kind == .lbj ? "train.side.front.car" : "waveform.path.ecg")
-                    .font(.caption.weight(.bold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundColor(rec.kind == .lbj ? .blue : .purple)
-                Spacer()
-                Text(RailNativeMapView.timeText(rec.time)).font(.caption2).foregroundColor(.secondary)
-                if rec.rssi > -128 { Text("\(rec.rssi)dBm").font(.caption2).foregroundColor(.secondary) }
-            }
-            HStack(alignment: .firstTextBaseline) {
-                Text(rec.displayTrain).font(.headline)
+                Text(rec.displayTrain)
+                    .font(.subheadline.weight(.semibold).monospaced())
                 if rec.kind == .lbj && rec.direction != "--" {
-                    Text(rec.direction).font(.subheadline).foregroundColor(.secondary)
+                    Text(rec.direction).font(.subheadline.weight(.semibold)).foregroundColor(.secondary)
                 }
                 if !rec.trainType.isEmpty {
-                    Text(rec.trainType).font(.caption2).foregroundColor(.secondary)
+                    Text(rec.trainType).font(.subheadline.weight(.semibold)).foregroundColor(.secondary)
                 }
-                Spacer()
-                if rec.speed != "-" { Text("\(rec.speed) km/h").font(.subheadline) }
-            }
-            if !rec.routeName.isEmpty || rec.model != "--" {
-                HStack(spacing: 8) {
-                    if rec.model != "--" { Text(rec.model).font(.caption) }
-                    if !rec.routeName.isEmpty { Text(rec.routeName).font(.caption).foregroundColor(.secondary) }
+                Spacer(minLength: 4)
+                Text(RailNativeMapView.timeText(rec.time))
+                    .font(.caption2.monospacedDigit()).foregroundColor(.secondary)
+                if rec.rssi > -128 {
+                    Text("\(rec.rssi)dBm").font(.caption2).foregroundColor(.secondary)
                 }
             }
-            HStack(spacing: 12) {
-                if rec.km != "-" { Text("公里 \(rec.km)").font(.caption2).foregroundColor(.secondary) }
-                if !rec.registration.isEmpty { Text("车号 \(rec.registration)").font(.caption2).foregroundColor(.secondary) }
-                if rec.latitude != nil {
-                    Label("已定位", systemImage: "location.fill")
-                        .font(.caption2).foregroundColor(.green)
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())],
+                      alignment: .leading, spacing: 3) {
+                ForEach(railFields(rec)) { field in
+                    HStack(spacing: 4) {
+                        Text(field.key).font(.caption2).foregroundColor(.secondary)
+                        Spacer(minLength: 2)
+                        Text(field.value.isEmpty ? "--" : field.value)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 4)
+    }
+
+    private func railFields(_ rec: RailRecord) -> [RailField] {
+        if rec.kind == .tdcs {
+            return [
+                RailField(key: "信号", value: rec.sig), RailField(key: "信号类型", value: rec.sigType),
+                RailField(key: "本务/补机", value: rec.crew), RailField(key: "车次种类", value: rec.trainClass.isEmpty ? "--" : rec.trainClass),
+                RailField(key: "车次", value: rec.paddedTrainNumber), RailField(key: "车型", value: rec.locoType),
+                RailField(key: "机车号", value: rec.locoNo > 0 ? String(rec.locoNo) : "--"),
+                RailField(key: "公里标", value: rec.kmPost),
+                RailField(key: "总重", value: rec.weight > 0 ? "\(rec.weight)t" : "--"),
+                RailField(key: "计长", value: rec.length10 > 0 ? String(format: "%.1f", Double(rec.length10) / 10.0) : "--"),
+                RailField(key: "辆数", value: rec.cars > 0 ? String(rec.cars) : "--"),
+                RailField(key: "车站", value: "\(rec.station)\(rec.stationExt > 0 ? "/\(rec.stationExt)" : "")"),
+                RailField(key: "区间", value: String(rec.section)), RailField(key: "线路", value: String(rec.routeCode)),
+                RailField(key: "司机", value: rec.driver == "0" ? "--" : rec.driver),
+                RailField(key: "状态", value: rec.testFrame ? "TEST/CRC ok" : "ok/CRC ok"),
+            ]
+        }
+        return [
+            RailField(key: "方向", value: rec.direction), RailField(key: "前缀", value: rec.trainPrefix.isEmpty ? "--" : rec.trainPrefix),
+            RailField(key: "车型", value: rec.model), RailField(key: "车号", value: rec.registration.isEmpty ? "--" : rec.registration),
+            RailField(key: "线路", value: rec.routeName.isEmpty ? "--" : rec.routeName),
+            RailField(key: "公里标", value: rec.km),
+            RailField(key: "报文", value: rec.hasDetail ? "详情" : (rec.hasShort ? "短报文" : "--")),
+            RailField(key: "定位", value: rec.latitude != nil ? "已定位" : "--"),
+        ]
     }
 
     @ViewBuilder

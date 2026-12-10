@@ -66,17 +66,21 @@ def tdcs_frame(c: dict) -> bytes:
     f[p + 10] = c.get("locoType", 0) & 0xFF
     f[p + 11] = 0
     f[p + 12:p + 14] = struct.pack("<H", int(c.get("locoNo", 0)))
-    f[p + 14:p + 17] = struct.pack("<I", int(c.get("km", 0)))[:3]
+    km = int(c.get("km", 0))
+    km_flags = (0x80 if c.get("kmNeg") else 0) | (0x40 if c.get("kmInc") else 0)
+    f[p + 14] = km & 0xFF
+    f[p + 15] = (km >> 8) & 0xFF
+    f[p + 16] = ((km >> 16) & 0x3F) | km_flags
     f[p + 17:p + 20] = struct.pack("<I", int(c.get("speed", 0)))[:3]
     f[p + 20:p + 22] = struct.pack("<H", int(c.get("weight", 0)))
     f[p + 22:p + 24] = struct.pack("<H", int(c.get("length10", 0)))
     f[p + 24] = c.get("cars", 0) & 0xFF
     f[p + 25] = c.get("station", 0) & 0xFF
-    f[p + 26] = 0
+    f[p + 26] = c.get("stationExt", 0) & 0xFF
     f[p + 27] = c.get("section", 0) & 0xFF
     f[p + 28] = c.get("route", 0) & 0xFF
     f[p + 29:p + 31] = struct.pack("<H", int(c.get("driver", 0)))
-    f[p + 31] = 0
+    f[p + 31] = c.get("driverExt", 0) & 0xFF
     crc = 0
     for b in f[:43]:
         crc ^= b << 8

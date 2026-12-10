@@ -45,8 +45,15 @@ struct RailRecord: Identifiable, Codable, Hashable {
     var trainClass: String = ""
     var locoType: String = ""
     var locoNo: Int = 0
-    var station: String = ""
-    var section: String = ""
+    var station: Int = 0
+    var stationExt: Int = 0
+    var section: Int = 0
+    var routeCode: Int = 0
+    var driverExt: Int = 0
+    var kmValid: Bool = false
+    var kmNeg: Bool = false
+    var kmInc: Bool = false
+    var kmAbs: Int = 0
     var rawFrame: Data = Data()
     var sig: String = "--"
     var sigType: String = "--"
@@ -54,9 +61,8 @@ struct RailRecord: Identifiable, Codable, Hashable {
     var weight: Int = 0
     var length10: Int = 0
     var cars: Int = 0
-    var lineName: String = ""
     var driver: String = "--"
-    var kmPost: String = "-"
+    var kmPost: String = "----"
     var testFrame: Bool = false
 
     // MARK: - LBJ BCD alphabet (same as the decoder's 4-bit cells)
@@ -193,6 +199,9 @@ struct RailRecord: Identifiable, Codable, Hashable {
         }
     }
 
+    /// TNC-style 车次 field: 7-digit zero padding (0000846).
+    var paddedTrainNumber: String { String(format: "%07d", trainNumber) }
+
     /// D + 0000846 -> D846 (leading zeroes dropped), per the TNC page header.
     var displayTrain: String {
         switch kind {
@@ -279,7 +288,14 @@ struct RailRecord: Identifiable, Codable, Hashable {
                 locoType = other.locoType
                 locoNo = other.locoNo
                 station = other.station
+                stationExt = other.stationExt
                 section = other.section
+                routeCode = other.routeCode
+                driverExt = other.driverExt
+                kmValid = other.kmValid
+                kmNeg = other.kmNeg
+                kmInc = other.kmInc
+                kmAbs = other.kmAbs
                 rawFrame = other.rawFrame
                 sig = other.sig
                 sigType = other.sigType
@@ -287,7 +303,6 @@ struct RailRecord: Identifiable, Codable, Hashable {
                 weight = other.weight
                 length10 = other.length10
                 cars = other.cars
-                lineName = other.lineName
                 driver = other.driver
                 kmPost = other.kmPost
                 testFrame = other.testFrame
@@ -385,7 +400,8 @@ struct RailRecord: Identifiable, Codable, Hashable {
         r.trainClass = cls
         r.trainNumber = number
         r.trainKey = String(number)
-        r.locoType = String(format: "%02X", f[p + 10])
+        let locoCode = Int(f[p + 10])
+        r.locoType = "\(models[locoCode] ?? String(format: "%02X", locoCode)) (\(locoCode))"
         r.locoNo = Int(f[p + 12]) | (Int(f[p + 13]) << 8)
         r.weight = Int(f[p + 20]) | (Int(f[p + 21]) << 8)
         r.length10 = Int(f[p + 22]) | (Int(f[p + 23]) << 8)
@@ -393,15 +409,26 @@ struct RailRecord: Identifiable, Codable, Hashable {
         r.sig = sigIdx < sigNames.count ? sigNames[sigIdx] : "未知"
         r.sigType = (sigTypeIdx >= 2 && sigTypeIdx < sigNames.count) ? sigNames[sigTypeIdx] : "未知"
         r.crew = crewIdx < crewNames.count ? crewNames[crewIdx] : "--"
-        r.station = Self.ascii(f[p + 25])
-        r.section = Self.ascii(f[p + 27])
-        r.lineName = Self.ascii(f[p + 28])
+        r.station = Int(f[p + 25])
+        r.stationExt = Int(f[p + 26])
+        r.section = Int(f[p + 27])
+        r.routeCode = Int(f[p + 28])
         r.driver = String(Int(f[p + 29]) | (Int(f[p + 30]) << 8))
-        let kmAbs = Int(f[p + 14]) | (Int(f[p + 15]) << 8) | ((Int(f[p + 16]) & 0x3F) << 16)
-        if !(f[p + 14] == 0xFF && f[p + 15] == 0xFF && f[p + 16] == 0xFF), kmAbs > 0 {
-            r.kmPost = (f[p + 16] & 0x80) != 0 ? "-\(kmAbs)" : String(kmAbs)
-        }
+        r.driverExt = Int(f[p + 31])
         r.testFrame = f[7] == 0xFF && f[8] == 0xFF && f[9] == 0xFF
+
+        // Same format as the TNC page's fmtKm(): -K123+045^ / K123+045v.
+        r.kmValid = !(f[p + 14] == 0xFF && f[p + 15] == 0xFF && f[p + 16] == 0xFF)
+        r.kmNeg = (f[p + 16] & 0x80) != 0
+        r.kmInc = (f[p + 16] & 0x40) != 0
+        r.kmAbs = Int(f[p + 14]) | (Int(f[p + 15]) << 8) | ((Int(f[p + 16]) & 0x3F) << 16)
+        if r.kmValid {
+            let km = r.kmAbs / 1000
+            let rem = r.kmAbs % 1000
+            r.kmPost = (r.kmNeg ? "-" : "") + "K\(km)+\(String(format: "%03d", rem))\(r.kmInc ? "^" : "v")"
+        } else {
+            r.kmPost = "----"
+        }
         r.rawFrame = raw.frame
         r.rebuildTrainNo()
         return r
