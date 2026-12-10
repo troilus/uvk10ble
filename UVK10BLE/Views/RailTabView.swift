@@ -135,18 +135,29 @@ private struct RailNativeMapView: UIViewRepresentable {
         return f.string(from: d)
     }
 
-    /// White marker: 🚄 on top, train number below, both always visible.
+    /// White rounded badge with the train number inside (no emoji).
     static func trainImage(trainNo: String) -> UIImage {
-        let size = CGSize(width: 110, height: 46)
+        let font = UIFont.systemFont(ofSize: 12, weight: .semibold)
+        let text = trainNo as NSString
+        let textSize = text.size(withAttributes: [.font: font])
+        let w = max(44, textSize.width + 16)
+        let h: CGFloat = 24
+        let size = CGSize(width: w, height: h)
         let renderer = UIGraphicsImageRenderer(size: size)
         return renderer.image { _ in
-            NSString(string: "🚄").draw(at: CGPoint(x: 39, y: 0),
-                withAttributes: [.font: UIFont.systemFont(ofSize: 26)])
-            NSString(string: trainNo).draw(at: CGPoint(x: 0, y: 27),
-                withAttributes: [
-                    .font: UIFont.systemFont(ofSize: 12, weight: .semibold),
-                    .foregroundColor: UIColor.label,
-                ])
+            let rect = CGRect(origin: .zero, size: size).insetBy(dx: 1, dy: 1)
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: 8)
+            UIColor.white.setFill()
+            path.fill()
+            UIColor.systemGray3.setStroke()
+            path.lineWidth = 1
+            path.stroke()
+            text.draw(at: CGPoint(x: (w - textSize.width) / 2,
+                                  y: (h - textSize.height) / 2),
+                      withAttributes: [
+                        .font: font,
+                        .foregroundColor: UIColor.label,
+                      ])
         }
     }
 
@@ -168,7 +179,7 @@ private struct RailNativeMapView: UIViewRepresentable {
                 ?? MKAnnotationView(annotation: annotation, reuseIdentifier: "RailTrain")
             v.annotation = annotation
             v.image = RailNativeMapView.trainImage(trainNo: train.trainNo)
-            v.centerOffset = CGPoint(x: 0, y: -14)
+            v.centerOffset = CGPoint(x: 0, y: -12)
             v.canShowCallout = true
             return v
         }
@@ -233,18 +244,16 @@ struct RailTabView: View {
                         .foregroundColor(store.railConnected ? .green : .secondary)
                 }
             }
-            .navigationDestination(for: RailRecord.self) { rec in
-                RailDetailView(rec: rec) { target in
-                    if let lat = target.latitude, let lon = target.longitude {
-                        mapCenterRequest = RailMapCenter(lat: lat, lon: lon)
-                    }
-                    selectedTrain = target.displayTrain
-                    subTab = "地图"
-                }
-            }
             .onAppear { store.startRailPolling() }
             .onDisappear { store.stopRailPolling() }
         }
+    }
+
+    private func jumpToMap(_ rec: RailRecord) {
+        guard let lat = rec.latitude, let lon = rec.longitude else { return }
+        mapCenterRequest = RailMapCenter(lat: lat, lon: lon)
+        selectedTrain = rec.displayTrain
+        subTab = "地图"
     }
 
     private var railRecordsList: some View {
@@ -258,7 +267,12 @@ struct RailTabView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(store.railRecords) { rec in
-                    NavigationLink(value: rec) { railRow(rec) }
+                    if rec.kind == .lbj, rec.latitude != nil, rec.longitude != nil {
+                        Button { jumpToMap(rec) } label: { railRow(rec) }
+                            .buttonStyle(.plain)
+                    } else {
+                        railRow(rec)
+                    }
                 }
                 .listStyle(.plain)
             }
@@ -268,11 +282,19 @@ struct RailTabView: View {
     @ViewBuilder
     private func railRow(_ rec: RailRecord) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
+            HStack {
                 Label(rec.kind == .lbj ? "列车预警" : "车次号校核",
                       systemImage: rec.kind == .lbj ? "train.side.front.car" : "waveform.path.ecg")
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(rec.kind == .lbj ? .blue : .purple)
+                Spacer(minLength: 4)
+                Text(RailNativeMapView.timeText(rec.time))
+                    .font(.caption2.monospacedDigit()).foregroundColor(.secondary)
+                if rec.rssi > -128 {
+                    Text("\(rec.rssi)dBm").font(.caption2).foregroundColor(.secondary)
+                }
+            }
+            HStack(spacing: 6) {
                 Text(rec.displayTrain)
                     .font(.subheadline.weight(.semibold).monospaced())
                 if rec.kind == .lbj && rec.direction != "--" {
@@ -281,12 +303,12 @@ struct RailTabView: View {
                 if !rec.trainType.isEmpty {
                     Text(rec.trainType).font(.subheadline.weight(.semibold)).foregroundColor(.secondary)
                 }
-                Spacer(minLength: 4)
-                Text(RailNativeMapView.timeText(rec.time))
-                    .font(.caption2.monospacedDigit()).foregroundColor(.secondary)
-                if rec.rssi > -128 {
-                    Text("\(rec.rssi)dBm").font(.caption2).foregroundColor(.secondary)
+                if rec.kind == .lbj && rec.latitude != nil && rec.longitude != nil {
+                    Image(systemName: "location.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.green)
                 }
+                Spacer(minLength: 0)
             }
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())],
                       alignment: .leading, spacing: 3) {
@@ -328,7 +350,6 @@ struct RailTabView: View {
             RailField(key: "线路", value: rec.routeName.isEmpty ? "--" : rec.routeName),
             RailField(key: "公里标", value: rec.km),
             RailField(key: "报文", value: rec.hasDetail ? "详情" : (rec.hasShort ? "短报文" : "--")),
-            RailField(key: "定位", value: rec.latitude != nil ? "已定位" : "--"),
         ]
     }
 
