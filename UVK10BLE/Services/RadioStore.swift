@@ -444,11 +444,12 @@ final class RadioStore: ObservableObject {
         ingestRailFrame(frame)
     }
 
-    /// Parse a 0x0744/0x0741 frame body into records, dedupe, cap the list.
+    /// Parse a 0x0744/0x0741 frame body into records and fold each page into
+    /// its per-train entry (K1 `lbj_dual.c` merge rules), then cap the list.
     private func ingestRailFrame(_ frame: K10Protocol.DecodedFrame) {
         let parsed = K10Protocol.parseRailBody(frame.body)
         let now = Date()
-        var added = false
+        var changed = false
         for raw in parsed.records {
             let rec: RailRecord?
             if raw.type == 1 {
@@ -459,17 +460,73 @@ final class RadioStore: ObservableObject {
                 rec = nil
             }
             guard let rec else { continue }
-            let key = rec.dedupKey
-            if railSeenKeys.contains(key) { continue }
-            railSeenKeys.insert(key)
-            railRecords.insert(rec, at: 0)
-            added = true
+            // Short LBJ status pages (< 15 chars) carry no report fields.
+            guard rec.kind != .lbj || rec.hasShort || rec.hasDetail else { continue }
+            if upsertRailRecord(rec) { changed = true }
         }
-        if added {
+        if changed {
             if railRecords.count > 300 { railRecords = Array(railRecords.prefix(300)) }
             railMapVersion &+= 1
             scheduleRailCacheSave()
         }
+    }
+
+    /// Find the entry a page belongs to.  Priority follows the firmware:
+    /// 8-digit registration, then 6-digit train number, then a short window
+    /// where the other half of the report is still waiting.
+    private func railEntryIndex(for rec: RailRecord) -> Int? {
+        if rec.kind == .lbj {
+            if !rec.registration.isEmpty,
+               let i = railRecords.firstIndex(where: {
+                   $0.kind == .lbj && $0.registration == rec.registration
+               }) { return i }
+            if !rec.trainKey.isEmpty,
+               let i = railRecords.firstIndex(where: {
+                   $0.kind == .lbj && !$0.trainKey.isEmpty && $0.trainKey == rec.trainKey
+               }) { return i }
+            return railRecords.firstIndex { item in
+                guard item.kind == .lbj,
+                      abs(item.time.timeIntervalSince(rec.time)) <= 2 else { return false }
+                if rec.hasShort && !rec.hasDetail { return item.hasDetail && !item.hasShort }
+                if rec.hasDetail && !rec.hasShort { return item.hasShort && !item.hasDetail }
+                return false
+            }
+        }
+        // TDCS: same train class + number inside 30 s (TDCS_MERGE_SECS).
+        return railRecords.firstIndex { item in
+            item.kind == .tdcs && item.trainClass == rec.trainClass &&
+            item.trainNumber == rec.trainNumber &&
+            abs(item.time.timeIntervalSince(rec.time)) <= 30
+        }
+    }
+
+    /// Insert or update one train entry.  A detail page that learned the
+    /// registration also absorbs a short-only entry for the same train.
+    @discardableResult
+    private func upsertRailRecord(_ rec: RailRecord) -> Bool {
+        if let idx = railEntryIndex(for: rec) {
+            railRecords[idx].merge(with: rec)
+            let merged = railRecords.remove(at: idx)
+            railRecords.insert(merged, at: 0)
+
+            if rec.kind == .lbj, !rec.registration.isEmpty {
+                var absorbed = railRecords[0]
+                var rest: [RailRecord] = []
+                let key = absorbed.trainKey
+                for item in railRecords.dropFirst() {
+                    if item.kind == .lbj && !item.hasDetail &&
+                       !item.trainKey.isEmpty && item.trainKey == key {
+                        absorbed.merge(with: item)   // absorb the short-only twin
+                    } else {
+                        rest.append(item)
+                    }
+                }
+                railRecords = [absorbed] + rest
+            }
+        } else {
+            railRecords.insert(rec, at: 0)
+        }
+        return true
     }
 
     /* 原厂 v8.02.16 协议无免锁机实时调频指令，暂注释保留
@@ -856,7 +913,7 @@ final class RadioStore: ObservableObject {
         guard let data = try? Data(contentsOf: railFileURL),
               let saved = try? JSONDecoder().decode([RailRecord].self, from: data) else { return }
         railRecords = Array(saved.prefix(300))
-        railSeenKeys = Set(railRecords.map { $0.dedupKey })
+        railSeenKeys = Set(railRecords.map { $0.mergeKey })
     }
 
     private var isStationsFileURL: URL {

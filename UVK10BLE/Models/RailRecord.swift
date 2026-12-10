@@ -2,15 +2,15 @@ import Foundation
 
 /// A decoded railway page received from the UV-K10 Pro LBJ firmware.
 ///
-/// The radio hands over the raw page only (LBJ address/func/BCD text or a
-/// TDCS 45-byte frame).  All field parsing happens here, ported from the
-/// railtnc web page (`tools/railtnc/js/lbj.js` and `tdcs.js`) so the app and
-/// the web page show the same fields.
+/// The radio hands over raw pages only (LBJ address/func/BCD text or a TDCS
+/// 45-byte frame).  Field parsing is ported from the railtnc web page; a short
+/// POCSAG page and its detail page are assembled into one record by
+/// `RadioStore.upsertRailRecord()` following the K1 `lbj_dual.c` merge rules.
 struct RailRecord: Identifiable, Codable, Hashable {
     let id: String
     let kind: Kind
-    let time: Date
-    let rssi: Int
+    var time: Date
+    var rssi: Int
 
     enum Kind: String, Codable { case lbj, tdcs }
 
@@ -22,22 +22,42 @@ struct RailRecord: Identifiable, Codable, Hashable {
     var routeName: String = ""
     var model: String = "--"
 
-    // LBJ detail
+    // Merge keys and short/detail halves
+    var trainKey: String = ""          // LBJ 6 digits, TDCS number as string
+    var trainPrefix: String = ""       // LBJ decoded prefix, TDCS class letters
+    var trainNumber: Int = 0
+    var hasShort: Bool = false
+    var hasDetail: Bool = false
+    var registration: String = ""      // 8-digit model + loco number
+    var lastShortTime: Date? = nil
+    var lastDetailTime: Date? = nil
+    var rawPages: [String] = []
+    var hits: Int = 1
+
+    // LBJ detail (from the 50-char detail block)
     var address: UInt32 = 0
     var funcBits: UInt8 = 0
     var bcd: String = ""
-    var hasDetail: Bool = false
-    var registration: String = ""
     var latitude: Double? = nil
     var longitude: Double? = nil
 
-    // TDCS
+    // TDCS (all 18 fields of the A-class frame)
     var trainClass: String = ""
     var locoType: String = ""
     var locoNo: Int = 0
     var station: String = ""
     var section: String = ""
     var rawFrame: Data = Data()
+    var sig: String = "--"
+    var sigType: String = "--"
+    var crew: String = "--"
+    var weight: Int = 0
+    var length10: Int = 0
+    var cars: Int = 0
+    var lineName: String = ""
+    var driver: String = "--"
+    var kmPost: String = "-"
+    var testFrame: Bool = false
 
     // MARK: - LBJ BCD alphabet (same as the decoder's 4-bit cells)
     private static let nib: [Character: UInt8] = [
@@ -49,18 +69,16 @@ struct RailRecord: Identifiable, Codable, Hashable {
     private static let detMerged = 65
     private static let detMin = 15
 
-    /// Direction from the address function bits (TB/T 3504-2018: parity bits,
-    /// which match Chinese up=even/down=odd numbering).
+    private static let sigNames = ["始发车", "编组站", "出站", "进站", "通过", "预告", "容许"]
+    private static let crewNames = ["本务 货", "本务 客", "补机 货", "补机 客"]
+
+    /// Direction from the address function bits: 3 = 上行, 1 = 下行.
     private static func direction(_ funcBits: UInt8) -> String {
         funcBits == 3 ? "上行" : (funcBits == 1 ? "下行" : "--")
     }
 
     private static func isLbj(_ addr: UInt32) -> Bool {
         (addr &- 1233999) <= 3
-    }
-    private static func hasDetail(_ addr: UInt32, _ len: Int) -> Bool {
-        guard isLbj(addr) else { return false }
-        return addr >= 1234001 ? len >= detMin : len >= detMerged
     }
 
     private static func digv(_ s: [Character], _ n: Int) -> Int {
@@ -164,48 +182,183 @@ struct RailRecord: Identifiable, Codable, Hashable {
         334: "CJ5", 335: "CJ6", 400: "GCD-1000J", 403: "GX-160",
     ]
 
+    // MARK: - Derived display values
+
+    var trainType: String {
+        switch kind {
+        case .lbj:
+            return RailTrainType.trainType(trainPrefix.isEmpty ? trainNo : trainPrefix, trainNumber)
+        case .tdcs:
+            return RailTrainType.trainType(trainClass.isEmpty ? trainNo : trainClass, trainNumber)
+        }
+    }
+
+    /// D + 0000846 -> D846 (leading zeroes dropped), per the TNC page header.
+    var displayTrain: String {
+        switch kind {
+        case .lbj:
+            guard !trainKey.isEmpty else { return trainNo }
+            return RailTrainType.displayTrain(prefix: trainPrefix, digits: trainKey)
+        case .tdcs:
+            return RailTrainType.displayTrain(prefix: trainClass, digits: String(trainNumber))
+        }
+    }
+
+    /// Stable key for upsert merging: 8-digit registration first, then the
+    /// 6-digit train number, then a time-only fallback while either half is
+    /// still unknown (the K1 `history_merge()` priority).
+    var mergeKey: String {
+        switch kind {
+        case .lbj:
+            if !registration.isEmpty { return "lbj-reg-\(registration)" }
+            if !trainKey.isEmpty { return "lbj-trn-\(trainKey)" }
+            return "lbj-tmp-\(id)"
+        case .tdcs:
+            return "tdcs-\(trainClass)-\(trainNumber)"
+        }
+    }
+
+    private mutating func rebuildTrainNo() {
+        switch kind {
+        case .lbj:
+            trainNo = trainKey.isEmpty ? "--" :
+                RailTrainType.displayTrain(prefix: trainPrefix, digits: trainKey)
+        case .tdcs:
+            trainNo = RailTrainType.displayTrain(prefix: trainClass, digits: String(trainNumber))
+        }
+    }
+
+    /// Fold a newer page into this record.  The short block and detail block
+    /// own disjoint fields, so each side only writes what it actually carries.
+    mutating func merge(with other: RailRecord) {
+        guard other.kind == kind else { return }
+        if other.time > time { time = other.time }
+        rssi = other.rssi
+        hits += other.hits
+        for page in other.rawPages where !rawPages.contains(page) { rawPages.append(page) }
+        if rawPages.count > 20 { rawPages = Array(rawPages.suffix(20)) }
+
+        switch kind {
+        case .lbj:
+            if other.hasShort {
+                let wasShort = hasShort
+                hasShort = true
+                if let t = other.lastShortTime { lastShortTime = t }
+                if !other.trainKey.isEmpty {
+                    // A registration-matched detail absorbs a short-only entry.
+                    if !wasShort || trainKey.isEmpty { trainKey = other.trainKey }
+                    trainNumber = Int(trainKey) ?? 0
+                }
+                if other.direction != "--" { direction = other.direction }
+                if other.speed != "-" { speed = other.speed }
+                if other.km != "-" { km = other.km }
+                if other.funcBits != 0 { funcBits = other.funcBits }
+                if other.address != 0 { address = other.address }
+            }
+            if other.hasDetail {
+                hasDetail = true
+                if let t = other.lastDetailTime { lastDetailTime = t }
+                if !other.trainPrefix.isEmpty { trainPrefix = other.trainPrefix }
+                if !other.registration.isEmpty { registration = other.registration }
+                if other.model != "--" { model = other.model }
+                if !other.routeName.isEmpty { routeName = other.routeName }
+                if other.latitude != nil { latitude = other.latitude }
+                if other.longitude != nil { longitude = other.longitude }
+                if other.address != 0 { address = other.address }
+            }
+            rebuildTrainNo()
+
+        case .tdcs:
+            // Newest validated frame wins; all fields come together.
+            if other.time >= time {
+                speed = other.speed
+                direction = other.direction
+                trainKey = other.trainKey
+                trainNumber = other.trainNumber
+                trainClass = other.trainClass
+                locoType = other.locoType
+                locoNo = other.locoNo
+                station = other.station
+                section = other.section
+                rawFrame = other.rawFrame
+                sig = other.sig
+                sigType = other.sigType
+                crew = other.crew
+                weight = other.weight
+                length10 = other.length10
+                cars = other.cars
+                lineName = other.lineName
+                driver = other.driver
+                kmPost = other.kmPost
+                testFrame = other.testFrame
+                rebuildTrainNo()
+            }
+        }
+    }
+
     // MARK: - Constructors
+
     static func lbj(_ raw: K10Protocol.RailRawRecord, rssi: Int, now: Date = Date()) -> RailRecord {
         let chars = Array(raw.bcd)
-        let det = hasDetail(raw.addr, chars.count)
-        let merged = det && chars.count >= detMerged
-        let start = merged ? chars.count - detNib : 0
-        let d = Array(chars[start...])
-        let pref = det && d.count >= 4 ? decodePref(d) : ""
+        let len = chars.count
+        let addr = raw.addr
+        let known = isLbj(addr)
+        let merged = known && len >= detMerged
+        let detailPage = known && addr >= 1234001 && len >= detMin
+        let shortPage = known && addr <= 1234000 && len >= detMin
+        let hasDetail = merged || detailPage
+        let hasShort = merged || shortPage
+
+        // 65-char merged report: first 15 = short half, last 50 = detail half.
+        let shortCells: [Character] = merged ? Array(chars[0..<15]) : (hasShort ? chars : [])
+        let detailCells: [Character] = merged ? Array(chars[(len - detNib)...]) : (hasDetail ? chars : [])
+        let pref = hasDetail && detailCells.count >= 4 ? decodePref(detailCells) : ""
 
         var r = RailRecord(
-            id: "lbj-\(raw.addr)-\(raw.functionBits)-\(raw.bcd)-\(Int(now.timeIntervalSince1970))",
+            id: "lbj-\(addr)-\(raw.functionBits)-\(raw.bcd)-\(Int(now.timeIntervalSince1970))",
             kind: .lbj, time: now, rssi: rssi,
             trainNo: "--", direction: direction(raw.functionBits), speed: "-", km: "-",
-            address: raw.addr, funcBits: raw.functionBits, bcd: raw.bcd, hasDetail: det
+            address: addr, funcBits: raw.functionBits, bcd: raw.bcd
         )
-        guard chars.count >= 15 else { return r }
+        r.hasShort = hasShort
+        r.hasDetail = hasDetail
+        r.lastShortTime = hasShort ? now : nil
+        r.lastDetailTime = hasDetail ? now : nil
+        r.rawPages = [raw.bcd]
 
-        if det {
-            r.routeName = d.count >= 30 ? decodeRoute(d) : ""
+        if hasDetail {
+            let d = detailCells
+            r.trainPrefix = pref
+            if d.count >= 30 { r.routeName = decodeRoute(d) }
+            // Longitude is 3+2+1 = 6 digits and latitude 2+2+1 = 5 digits,
+            // but dmsToDeg() counts field separators too; hand it the full
+            // 9/8-char slices or both fixes silently fail to decode.
             if d.count >= 47 {
-                r.longitude = dmsToDeg(Array(d[30..<36]), 3, hemi: "E")
-                r.latitude = dmsToDeg(Array(d[39..<45]), 2, hemi: "N")
+                r.longitude = dmsToDeg(Array(d[30..<39]), 3, hemi: "E")
+                r.latitude = dmsToDeg(Array(d[39..<47]), 2, hemi: "N")
             }
             if d.count >= 12 && bcdpad(Array(d[4..<12]), 8) {
                 r.registration = String(d[4..<12])
-                let code = digv(Array(d[4..<7]), 3)
-                r.model = models[code] ?? "--"
+                r.model = models[digv(Array(d[4..<7]), 3)] ?? "--"
             }
         }
 
-        let sb = merged ? chars : (det ? chars : chars)
-        let digits = String(sb.prefix(6).filter { $0 != " " })
-        if !digits.isEmpty {
-            r.trainNo = pref + digits
+        if hasShort {
+            let sb = shortCells
+            let digits = String(sb.prefix(6).filter { $0 != " " && $0 != "?" })
+            if !digits.isEmpty {
+                r.trainKey = digits
+                r.trainNumber = Int(digits) ?? 0
+            }
+            if sb.count >= 9 && bcdpad(Array(sb[6..<9]), 3) {
+                r.speed = String(digv(Array(sb[6..<9]), 3))
+            }
+            if sb.count >= 15 && bcdpad(Array(sb[10..<15]), 5) {
+                let k = Array(sb[10..<15])
+                r.km = String(k[0..<4]) + "." + String(k[4])
+            }
         }
-        if sb.count >= 9 && bcdpad(Array(sb[6..<9]), 3) {
-            r.speed = String(digv(Array(sb[6..<9]), 3))
-        }
-        if sb.count >= 15 && bcdpad(Array(sb[10..<15]), 5) {
-            let k = Array(sb[10..<15])
-            r.km = String(k[0..<4]) + "." + String(k[4])
-        }
+        r.rebuildTrainNo()
         return r
     }
 
@@ -213,32 +366,48 @@ struct RailRecord: Identifiable, Codable, Hashable {
         let f = [UInt8](raw.frame)
         guard f.count >= 45, f[0] == 0x0C, f[1] == 43, f[10] == 32 else { return nil }
         let p = 11
+
         let cls = [f[p + 3], f[p + 4], f[p + 5], f[p + 6]]
             .map { $0 >= 0x20 && $0 < 0x7F ? String(UnicodeScalar($0)) : "" }.joined()
-        let trainNo = Int(f[p + 7]) | (Int(f[p + 8]) << 8) | (Int(f[p + 9]) << 16)
-        let locoType = String(format: "%02X", f[p + 10])
-        let locoNo = Int(f[p + 12]) | (Int(f[p + 13]) << 8)
+            .trimmingCharacters(in: .whitespaces)
+        let number = Int(f[p + 7]) | (Int(f[p + 8]) << 8) | (Int(f[p + 9]) << 16)
         let speed = (Int(f[p + 17]) | (Int(f[p + 18]) << 8) | (Int(f[p + 19]) << 16)) & 0x3FF
-        let station = f[p + 25]
-        let section = f[p + 27]
 
-        return RailRecord(
-            id: "tdcs-\(trainNo)-\(Int(now.timeIntervalSince1970))",
+        let sigIdx = Int(f[p] & 0x0F)
+        let sigTypeIdx = Int(f[p + 1] & 0x07)
+        let crewIdx = Int(f[p + 2] & 0x03)
+
+        var r = RailRecord(
+            id: "tdcs-\(number)-\(Int(now.timeIntervalSince1970))",
             kind: .tdcs, time: now, rssi: rssi,
-            trainNo: cls.isEmpty ? String(trainNo) : cls + String(trainNo),
-            direction: "--", speed: String(speed), km: "-",
-            trainClass: cls, locoType: locoType, locoNo: Int(locoNo),
-            station: station >= 0x20 && station < 0x7F ? String(UnicodeScalar(station)) : "",
-            section: section >= 0x20 && section < 0x7F ? String(UnicodeScalar(section)) : "",
-            rawFrame: raw.frame
+            direction: "--", speed: String(speed), km: "-"
         )
+        r.trainClass = cls
+        r.trainNumber = number
+        r.trainKey = String(number)
+        r.locoType = String(format: "%02X", f[p + 10])
+        r.locoNo = Int(f[p + 12]) | (Int(f[p + 13]) << 8)
+        r.weight = Int(f[p + 20]) | (Int(f[p + 21]) << 8)
+        r.length10 = Int(f[p + 22]) | (Int(f[p + 23]) << 8)
+        r.cars = Int(f[p + 24])
+        r.sig = sigIdx < sigNames.count ? sigNames[sigIdx] : "未知"
+        r.sigType = (sigTypeIdx >= 2 && sigTypeIdx < sigNames.count) ? sigNames[sigTypeIdx] : "未知"
+        r.crew = crewIdx < crewNames.count ? crewNames[crewIdx] : "--"
+        r.station = Self.ascii(f[p + 25])
+        r.section = Self.ascii(f[p + 27])
+        r.lineName = Self.ascii(f[p + 28])
+        r.driver = String(Int(f[p + 29]) | (Int(f[p + 30]) << 8))
+        let kmAbs = Int(f[p + 14]) | (Int(f[p + 15]) << 8) | ((Int(f[p + 16]) & 0x3F) << 16)
+        if !(f[p + 14] == 0xFF && f[p + 15] == 0xFF && f[p + 16] == 0xFF), kmAbs > 0 {
+            r.kmPost = (f[p + 16] & 0x80) != 0 ? "-\(kmAbs)" : String(kmAbs)
+        }
+        r.testFrame = f[7] == 0xFF && f[8] == 0xFF && f[9] == 0xFF
+        r.rawFrame = raw.frame
+        r.rebuildTrainNo()
+        return r
     }
 
-    /// Dedup key: LBJ = addr+func+bcd; TDCS = the 45-byte frame.
-    var dedupKey: String {
-        switch kind {
-        case .lbj: return "lbj-\(address)-\(funcBits)-\(bcd)"
-        case .tdcs: return "tdcs-\(rawFrame.map { String(format: "%02X", $0) }.joined())"
-        }
+    private static func ascii(_ b: UInt8) -> String {
+        b >= 0x20 && b < 0x7F ? String(UnicodeScalar(b)) : ""
     }
 }

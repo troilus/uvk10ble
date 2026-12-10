@@ -408,3 +408,15 @@
 "连接蓝牙后，解码的列车信息会实时出现" = "Connect Bluetooth to see decoded trains live";
 "已选：" = "Selected: ";
 "暂无列车定位（仅 LBJ 详情含经纬度）" = "No train positions (only LBJ detail carries coordinates)";
+
+"列车预警|车次号校核" = "Train Warning | Train No. Check";
+
+"列车预警" = "Train Warning";
+
+"车次号校核" = "Train No. Check";
+
+"暂无列车预警/车次号校核记录" = "No train warning / number-check records";
+
+"暂无列车定位（仅列车预警详情含经纬度）" = "No train positions (only train warning detail has coordinates)";
+
+"已定位 · 点击在地图显示" = "Located · tap to show on map";

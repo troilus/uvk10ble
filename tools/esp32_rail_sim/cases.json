@@ -1,0 +1,62 @@
+{
+  "version": "8.01.52",
+  "rssi": -72,
+  "records": [
+    {
+      "label": "short-D846-up",
+      "kind": "lbj",
+      "addr": 1233999,
+      "func": 3,
+      "short": { "digits": "846", "speed": "087", "km": "01234" }
+    },
+    {
+      "label": "detail-D846-up",
+      "kind": "lbj",
+      "addr": 1234001,
+      "func": 3,
+      "detail": {
+        "prefix": "D ",
+        "modelCode": "201",
+        "locoNo": "12345",
+        "route": "京广线",
+        "lon": "106453000",
+        "lat": "28234000"
+      }
+    },
+    {
+      "label": "merged-D846-down",
+      "kind": "lbj",
+      "addr": 1234000,
+      "func": 1,
+      "short": { "digits": "846", "speed": "065", "km": "01240" },
+      "detail": {
+        "prefix": "D ",
+        "modelCode": "201",
+        "locoNo": "12345",
+        "route": "京广线",
+        "lon": "106453000",
+        "lat": "28234000"
+      }
+    },
+    {
+      "label": "tdcs-D846",
+      "kind": "tdcs",
+      "sig": 3,
+      "sigType": 4,
+      "crew": 1,
+      "cls": "D",
+      "trainNo": 846,
+      "locoType": 199,
+      "locoNo": 1234,
+      "km": 1234,
+      "speed": 87,
+      "weight": 3000,
+      "length10": 120,
+      "cars": 12,
+      "station": 65,
+      "section": 67,
+      "route": 68,
+      "driver": 123
+    }
+  ]
+}

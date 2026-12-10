@@ -82,10 +82,10 @@ struct MainTabView: View {
                     }
                     .tag(AppTab.settings)
 
-                // 6. 铁路 RAIL（LBJ/TDCS 解码 + 列车位置地图）
+                // 6. 列车预警 / 车次号校核（LBJ/TDCS 解码 + 列车位置地图）
                 RailTabView()
                     .tabItem {
-                        Label("RAIL", systemImage: "train.side.front.car")
+                        Label("列车预警|车次号校核", systemImage: "train.side.front.car")
                     }
                     .tag(AppTab.rail)
             }

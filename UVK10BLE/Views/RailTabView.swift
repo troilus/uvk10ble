@@ -28,9 +28,15 @@ private struct RailTrainFix {
     let model: String
 }
 
+private struct RailMapCenter: Equatable {
+    let lat: Double
+    let lon: Double
+}
+
 private struct RailNativeMapView: UIViewRepresentable {
     let trains: [RailTrainFix]
     let revision: Int
+    let centerRequest: RailMapCenter?
     var onSelect: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -42,6 +48,9 @@ private struct RailNativeMapView: UIViewRepresentable {
         map.pointOfInterestFilter = .excludingAll
         map.isRotateEnabled = false
         map.register(MKMarkerAnnotationView.self, forAnnotationViewWithReuseIdentifier: "RailTrain")
+        // APRS-style close-in view instead of the old 200 km one-shot region.
+        let center = ChinaGeo.wgs2gcj(CLLocationCoordinate2D(latitude: 35, longitude: 105))
+        map.setRegion(MKCoordinateRegion(center: center, span: MKCoordinateSpan(latitudeDelta: 0.4, longitudeDelta: 0.4)), animated: false)
         return map
     }
 
@@ -87,13 +96,28 @@ private struct RailNativeMapView: UIViewRepresentable {
             map.addOverlay(poly)
         }
 
-        if revision == 1, let first = desired.first {
-            let region = MKCoordinateRegion(
-                center: first.coordinate, latitudinalMeters: 200_000, longitudinalMeters: 200_000
-            )
-            map.setRegion(region, animated: false)
+        // Recenter on an explicit locate request, or on the phone / first
+        // train while the user has not moved the map themselves.
+        if let req = centerRequest, req != ctx.lastCenterRequest {
+            ctx.lastCenterRequest = req
+            ctx.userMoved = false
+            let c = ChinaGeo.wgs2gcj(CLLocationCoordinate2D(latitude: req.lat, longitude: req.lon))
+            ctx.programmatic = true
+            map.setRegion(MKCoordinateRegion(center: c, span: Self.closeSpan), animated: false)
+            ctx.programmatic = false
+        } else if !ctx.userMoved {
+            let target: CLLocationCoordinate2D? =
+                map.userLocation.location.map { ChinaGeo.wgs2gcj($0.coordinate) }
+                ?? desired.first?.coordinate
+            if let c = target {
+                ctx.programmatic = true
+                map.setRegion(MKCoordinateRegion(center: c, span: Self.closeSpan), animated: false)
+                ctx.programmatic = false
+            }
         }
     }
+
+    private static let closeSpan = MKCoordinateSpan(latitudeDelta: 0.4, longitudeDelta: 0.4)
 
     private func desiredGroups(_ fixes: [RailTrainFix]) -> [String: [RailTrainFix]] {
         Dictionary(grouping: fixes, by: { $0.trainNo })
@@ -107,7 +131,15 @@ private struct RailNativeMapView: UIViewRepresentable {
 
     final class Coordinator: NSObject, MKMapViewDelegate {
         var parent: RailNativeMapView
+        var userMoved = false
+        var programmatic = false
+        var lastCenterRequest: RailMapCenter?
+
         init(parent: RailNativeMapView) { self.parent = parent }
+
+        func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
+            if !programmatic { userMoved = true }
+        }
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
             guard let train = annotation as? RailTrainAnnotation else { return nil }
@@ -143,13 +175,15 @@ struct RailTabView: View {
     @EnvironmentObject var store: RadioStore
     @State private var subTab: String = "记录"
     @State private var selectedTrain: String? = nil
-    private let tabs = ["记录", "RAILMAP"]
+    @State private var mapCenterRequest: RailMapCenter? = nil
+    private let tabs = ["记录", "地图"]
 
     private var trains: [RailTrainFix] {
         store.railRecords.compactMap { rec in
             guard rec.kind == .lbj, let lat = rec.latitude, let lon = rec.longitude else { return nil }
             return RailTrainFix(
-                trainNo: rec.trainNo, coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+                trainNo: rec.displayTrain,
+                coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
                 time: rec.time, model: rec.model
             )
         }
@@ -170,12 +204,21 @@ struct RailTabView: View {
                     railMap
                 }
             }
-            .navigationTitle("RAIL")
+            .navigationTitle("列车预警|车次号校核")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Text(store.railConnected ? "●" : "○")
                         .foregroundColor(store.railConnected ? .green : .secondary)
+                }
+            }
+            .navigationDestination(for: RailRecord.self) { rec in
+                RailDetailView(rec: rec) { target in
+                    if let lat = target.latitude, let lon = target.longitude {
+                        mapCenterRequest = RailMapCenter(lat: lat, lon: lon)
+                    }
+                    selectedTrain = target.displayTrain
+                    subTab = "地图"
                 }
             }
             .onAppear { store.startRailPolling() }
@@ -188,13 +231,13 @@ struct RailTabView: View {
             if store.railRecords.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "train.side.front.car").font(.system(size: 44)).foregroundColor(.secondary)
-                    Text("暂无 LBJ/TDCS 记录").foregroundColor(.secondary)
+                    Text("暂无列车预警/车次号校核记录").foregroundColor(.secondary)
                     Text("连接蓝牙后，解码的列车信息会实时出现").font(.caption).foregroundColor(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(store.railRecords) { rec in
-                    railRow(rec)
+                    NavigationLink(value: rec) { railRow(rec) }
                 }
                 .listStyle(.plain)
             }
@@ -205,7 +248,8 @@ struct RailTabView: View {
     private func railRow(_ rec: RailRecord) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Label(rec.kind == .lbj ? "LBJ" : "TDCS", systemImage: rec.kind == .lbj ? "train.side.front.car" : "waveform.path.ecg")
+                Label(rec.kind == .lbj ? "列车预警" : "车次号校核",
+                      systemImage: rec.kind == .lbj ? "train.side.front.car" : "waveform.path.ecg")
                     .font(.caption.weight(.bold))
                     .foregroundColor(rec.kind == .lbj ? .blue : .purple)
                 Spacer()
@@ -213,8 +257,13 @@ struct RailTabView: View {
                 if rec.rssi > -128 { Text("\(rec.rssi)dBm").font(.caption2).foregroundColor(.secondary) }
             }
             HStack(alignment: .firstTextBaseline) {
-                Text(rec.trainNo).font(.headline)
-                Text(rec.direction).font(.subheadline).foregroundColor(.secondary)
+                Text(rec.displayTrain).font(.headline)
+                if rec.kind == .lbj && rec.direction != "--" {
+                    Text(rec.direction).font(.subheadline).foregroundColor(.secondary)
+                }
+                if !rec.trainType.isEmpty {
+                    Text(rec.trainType).font(.caption2).foregroundColor(.secondary)
+                }
                 Spacer()
                 if rec.speed != "-" { Text("\(rec.speed) km/h").font(.subheadline) }
             }
@@ -226,8 +275,11 @@ struct RailTabView: View {
             }
             HStack(spacing: 12) {
                 if rec.km != "-" { Text("公里 \(rec.km)").font(.caption2).foregroundColor(.secondary) }
-                if !rec.registration.isEmpty { Text("注册 \(rec.registration)").font(.caption2).foregroundColor(.secondary) }
-                if rec.latitude != nil { Text("有定位").font(.caption2).foregroundColor(.green) }
+                if !rec.registration.isEmpty { Text("车号 \(rec.registration)").font(.caption2).foregroundColor(.secondary) }
+                if rec.latitude != nil {
+                    Label("已定位", systemImage: "location.fill")
+                        .font(.caption2).foregroundColor(.green)
+                }
             }
         }
         .padding(.vertical, 2)
@@ -235,29 +287,33 @@ struct RailTabView: View {
 
     @ViewBuilder
     private var railMap: some View {
-        ZStack(alignment: .top) {
-            RailNativeMapView(trains: trains, revision: store.railMapVersion, onSelect: { selectedTrain = $0 })
-                .ignoresSafeArea(edges: .bottom)
-            if trains.isEmpty {
-                VStack {
-                    Text("暂无列车定位（仅 LBJ 详情含经纬度）")
+        // The banner is a sibling below the map, never an overlay on top of
+        // the gesture area (the old ZStack hid it behind the map zoom).
+        VStack(spacing: 0) {
+            ZStack(alignment: .top) {
+                RailNativeMapView(
+                    trains: trains,
+                    revision: store.railMapVersion,
+                    centerRequest: mapCenterRequest,
+                    onSelect: { selectedTrain = $0 }
+                )
+                if trains.isEmpty {
+                    Text("暂无列车定位（仅列车预警详情含经纬度）")
                         .font(.caption).foregroundColor(.secondary)
                         .padding(8).background(.regularMaterial, in: Capsule())
-                    Spacer()
+                        .padding(.top, 12)
                 }
-                .padding(.top, 12)
             }
             if let sel = selectedTrain {
-                VStack {
+                HStack {
+                    Text("已选：\(sel)").font(.caption)
                     Spacer()
-                    HStack {
-                        Text("已选：\(sel)").font(.caption)
-                        Spacer()
-                        Button("关闭") { selectedTrain = nil }.font(.caption)
-                    }
-                    .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-                    .padding()
+                    Button("关闭") { selectedTrain = nil }.font(.caption)
                 }
+                .padding(12)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal)
+                .padding(.bottom, 8)
             }
         }
     }

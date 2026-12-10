@@ -31,6 +31,8 @@
 		A10000010000000000000017 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = D20000010000000000000002 /* InfoPlist.strings */; };
 		A10000010000000000000018 /* RailRecord.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000010000000000000018 /* RailRecord.swift */; };
 		A10000010000000000000019 /* RailTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000010000000000000019 /* RailTabView.swift */; };
+		A1000001000000000000001A /* RailDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000001000000000000001A /* RailDetailView.swift */; };
+		A1000001000000000000001B /* RailTrainType.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000001000000000000001B /* RailTrainType.swift */; };
 		A10000020000000000000091 /* aprs-symbols-primary.png in Resources */ = {isa = PBXBuildFile; fileRef = A10000010000000000000091 /* aprs-symbols-primary.png */; };
 		A10000020000000000000092 /* aprs-symbols-alternate.png in Resources */ = {isa = PBXBuildFile; fileRef = A10000010000000000000092 /* aprs-symbols-alternate.png */; };
 /* End PBXBuildFile section */
@@ -62,6 +64,8 @@
 		B10000010000000000000015 /* LocalizationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalizationManager.swift; sourceTree = "<group>"; };
 		B10000010000000000000018 /* RailRecord.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RailRecord.swift; sourceTree = "<group>"; };
 		B10000010000000000000019 /* RailTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RailTabView.swift; sourceTree = "<group>"; };
+		B1000001000000000000001A /* RailDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RailDetailView.swift; sourceTree = "<group>"; };
+		B1000001000000000000001B /* RailTrainType.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RailTrainType.swift; sourceTree = "<group>"; };
 		B20000010000000000000001 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		B20000010000000000000002 /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		B20000010000000000000003 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
@@ -119,6 +123,7 @@
 				B10000010000000000000003 /* K10Memory.swift */,
 				B10000010000000000000004 /* AX25Aprs.swift */,
 				B10000010000000000000018 /* RailRecord.swift */,
+				B1000001000000000000001B /* RailTrainType.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -149,6 +154,7 @@
 				B1000001000000000000000D /* ChannelsTabView.swift */,
 				B1000001000000000000000E /* SettingsTabView.swift */,
 				B10000010000000000000019 /* RailTabView.swift */,
+				B1000001000000000000001A /* RailDetailView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -250,6 +256,8 @@
 				A1000001000000000000000E /* SettingsTabView.swift in Sources */,
 				A10000010000000000000018 /* RailRecord.swift in Sources */,
 				A10000010000000000000019 /* RailTabView.swift in Sources */,
+				A1000001000000000000001A /* RailDetailView.swift in Sources */,
+				A1000001000000000000001B /* RailTrainType.swift in Sources */,
 				A10000010000000000000011 /* AprsIsClient.swift in Sources */,
 				A10000010000000000000012 /* SatelliteDoppler.swift in Sources */,
 				A10000010000000000000013 /* K10BackupDocument.swift in Sources */,
