@@ -48,10 +48,16 @@
 
 ## 测试
 
-- `tools/esp32_rail_sim/`：ESP32 伪装 UV-K10（NimBLE），
-  `cases.json` 定义 LBJ 短/详情/合并 + TDCS 测试页，`mkframe.py` 生成 `frames.h`。
-  改测试数据后必须重跑 `python mkframe.py`。
-- 测试板 CH340 在 **COM3**。
+- `tools/esp32_rail_sim/`：ESP32 伪装 UV-K10。
+  **`micropython/main.py` 是当前方案**（MicroPython v1.29.0，1.79 MB 固件，
+  已烧到 COM3）；`esp32_rail_sim.ino` 是 Arduino/NimBLE 备选，需要 380 MB
+  toolchain，代理下反复超时，别走那条。
+  `cases.json` 定义 LBJ 短/详情/合并 + TDCS 测试页，`mkframe.py` 同时生成
+  `frames.h`（Arduino）和 `cases.py`（MicroPython）。改完必须重跑
+  `python mkframe.py`，再用 mpremote 把 `cases.py` 推上板。
+- 测试板 CH340 在 **COM3**（MAC `38:3e:51:d4:b8:64`）。
+  MicroPython v1.29.0 的 `ble.config(gap_name/rxbuf)` 会报
+  `ValueError: unknown config param`，设备名要写进 adv data。
 - iOS 构建只能走 GitHub Actions `build-ipa.yml`（`macos-latest`，
   `macos-15` 曾反复排队超时），产物 unsigned IPA，用 Sideloadly/AltStore 签名。
   **`build-ipa.yml` 只有 `workflow_dispatch`，push 不会自动编译**：
