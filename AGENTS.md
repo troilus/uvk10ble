@@ -1,0 +1,58 @@
+# AGENTS.md — uvk10ble (iOS + Android RAIL app)
+
+## 仓库定位
+
+- 私有库 `troilus/uvk10ble`。**只推私有库**，绝不推公开 fork。
+- 同时包含 iOS SwiftUI App（`UVK10BLE/`）和 Android RAIL APK（`android/`）。
+- **iOS 的地图是 Apple MapKit（MKMapView）**；自绘高德瓦片是 Android
+  `RailMapView.kt`，别把两者搞混。
+- iOS 没有 "APRS Monitor" 详情页实现，只有 APRS 的 Monitor 原始包子页；
+  RAIL 的详情页是 `Views/RailDetailView.swift`。
+
+## BLE 协议（给 ESP32 模拟器用）
+
+- 服务 `0xFF12`，写 `0xFFF2`，通知 `0xFFF3`（16-bit CBUUID，会匹配 0000xxxx 前缀）。
+- 帧：`AB CD | payloadLen u16 LE | cmd u16 LE | bodyLen u16 LE | body |
+  crc16_8408(payload) u16 LE | DC BA`。
+  CRC：init 0xFFFF，反射 poly 0x8408，最后取反。
+- 握手 `0x02BC → 0x02BD`，回复 body 前 16 字节是版本字符串（NUL 结尾）。
+- RAIL：`0x0740 → 0x0741`（轮询全部页），`0x0744` 是解码时主动推一页。
+  body = `[Len][Drops][Mode][Rssi int8][type][plen][payload]...`。
+  - type 1 = LBJ：`addr u32 LE + func u8 + ASCII BCD`；
+    `func 3=上行, 1=下行`；addr 1233999/4000 短块，1234001/4002 详情块，
+    `len>=65` 合并块（前 15 短 + 后 50 详情）。
+  - type 2 = TDCS：原始 45 字节 A 类帧，`f[0]=0x0C, f[1]=43, f[10]=32`。
+- **K10 固件发的是 raw 页，不是合并记录**：`rx_event.c` 的独立 ring，
+  `lbj_dual.c` 的 history 合并只给机器 UI 用。所以合并逻辑在 App 侧做。
+
+## RAIL 合并规则（照 K1 `lbj_dual.c`）
+
+- 匹配优先级：8 位车号(reg) → 6 位车次数字(trainKey) → 2 秒内"短块等详情 /
+  详情等短块"的互补配对（`LBJ_MERGE_SECS=2`）。
+- 短块只写车次/方向/速度/公里标；详情块只写前缀/车型/车号/线路/经纬度；
+  65 字符合并块两边都写。新字段覆盖旧字段，时间取最新。
+- TDCS 按 `class + 车次号`，30 秒窗口（`TDCS_MERGE_SECS`）。
+- 车次类型表 `Models/RailTrainType.swift` 从 Web TNC `train_type.js` 移植；
+  2026 版里 D=动集、X/G/T/K=高速，军车号（90001-91998/93001-94998）屏蔽。
+  显示时去前导零：`D 0000846 → D846`。
+- 经纬度解码坑：`dmsToDeg` 需要 `dg+6` 个字符，所以经度要传 `d[30..<39]`、
+  纬度传 `d[39..<47]`，原先用 6/5 字符切片永远解不出来。
+
+## 地图 / UI
+
+- RAILMAP span `0.4°`（原来固定 200 km 且只在首条记录时设一次）。
+  中心优先手机定位 → 第一条有坐标记录；用户手动拖动后不再自动居中。
+- banner 必须是地图的兄弟节点（VStack 下方），不能用 ZStack 盖在地图上，
+  否则会被地图缩放挡住。
+- 详情页不打印经纬度数字，只给 `location.fill` 按钮；点击切回 RAILMAP 并居中。
+
+## 测试
+
+- `tools/esp32_rail_sim/`：ESP32 伪装 UV-K10（NimBLE），
+  `cases.json` 定义 LBJ 短/详情/合并 + TDCS 测试页，`mkframe.py` 生成 `frames.h`。
+  改测试数据后必须重跑 `python mkframe.py`。
+- 测试板 CH340 在 **COM3**。
+- iOS 构建只能走 GitHub Actions `build-ipa.yml`（`macos-latest`，
+  `macos-15` 曾反复排队超时），产物 unsigned IPA，用 Sideloadly/AltStore 签名。
+- Android APK 签名 keystore `D:\新建文件夹\uvk10rail.jks`，alias `uvk10rail`，
+  密码 `uvk10rail2026`；CI 用 apksigner v2+v3。
