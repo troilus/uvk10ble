@@ -167,7 +167,7 @@ private struct RailNativeMapView: UIViewRepresentable {
             let v = mapView.dequeueReusableAnnotationView(withIdentifier: "RailTrain")
                 ?? MKAnnotationView(annotation: annotation, reuseIdentifier: "RailTrain")
             v.annotation = annotation
-            v.image = Self.trainImage(trainNo: train.trainNo)
+            v.image = RailNativeMapView.trainImage(trainNo: train.trainNo)
             v.centerOffset = CGPoint(x: 0, y: -14)
             v.canShowCallout = true
             return v
