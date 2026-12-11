@@ -143,6 +143,16 @@ class RailRepository(private val context: Context) {
         save(emptyList())
     }
 
+    /** Remove one card (long-press delete). */
+    fun delete(id: String) {
+        val list = _records.value.toMutableList()
+        if (list.removeAll { it.id == id }) {
+            _records.value = list
+            _version.value = _version.value + 1
+            save(list)
+        }
+    }
+
     private fun save(list: List<RailRecord>) {
         try {
             val arr = JSONArray()

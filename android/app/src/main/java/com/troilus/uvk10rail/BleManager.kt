@@ -64,6 +64,7 @@ class BleManager(private val appContext: Context) {
     private var connectDeferred: CompletableDeferred<Boolean>? = null
     private var writeAck: CompletableDeferred<Boolean>? = null
     private var mtu = 23
+    private var scanCallback: ScanCallback? = null
 
     sealed class BleState {
         object Disconnected : BleState()
@@ -96,6 +97,7 @@ class BleManager(private val appContext: Context) {
     fun startScan(onResult: (BluetoothDevice) -> Unit) {
         if (!hasPermissions()) { _state.value = BleState.Error("权限不足"); return }
         if (adapter?.isEnabled != true) { _state.value = BleState.Error("蓝牙未开启"); return }
+        stopScan()
         _state.value = BleState.Scanning()
         val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult?) {
@@ -105,9 +107,16 @@ class BleManager(private val appContext: Context) {
                 _state.value = BleState.Error("扫描失败 ($errorCode)")
             }
         }
+        scanCallback = cb
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
         scanner?.startScan(null, settings, cb)
+    }
+
+    fun stopScan() {
+        val cb = scanCallback ?: return
+        scanCallback = null
+        try { scanner?.stopScan(cb) } catch (_: Exception) { }
     }
 
     fun connect(device: BluetoothDevice): Boolean {
@@ -248,6 +257,7 @@ class BleManager(private val appContext: Context) {
     )
 
     fun disconnect() {
+        stopScan()
         gatt?.disconnect()
         gatt?.close()
         gatt = null

@@ -8,7 +8,6 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
-import android.graphics.drawable.BitmapDrawable
 import android.os.AsyncTask
 import android.util.AttributeSet
 import android.view.GestureDetector
@@ -19,23 +18,36 @@ import kotlin.math.*
 
 /**
  * Self-drawn slippy map using keyless Amap (Gaode) raster tiles — the same
- * source as the railtnc web page (js/map.js). WGS-84 train fixes are converted
- * to GCJ-02 before drawing (Amap tiles are GCJ-02). Each train's fixes are
- * joined by a thin line in time order, newest gets a label. After 3 tile
- * failures the same points are drawn on a plain projected background.
+ * source as the railtnc web page (js/map.js).
+ *
+ * Coordinates: the tile/projection space is GCJ-02 (what Amap serves), so the
+ * map center is stored in GCJ-02 too.  Train fixes and the phone fix arrive in
+ * WGS-84 and are converted at the call site / at draw time.  Keeping the center
+ * in GCJ matters at the 5 km zoom: the WGS/GCJ offset is ~500 m there.
+ *
+ * Zoom is fractional: tiles come from `floor(zoom)` and are scaled by
+ * 2^(zoom-floor) so pinch feels continuous.  Drag moves the content with the
+ * finger (GestureDetector's distance is previous-current, hence the plus).
  */
 class RailMapView @JvmOverloads constructor(
     context: Context, attrs: AttributeSet? = null
 ) : View(context, attrs) {
 
     private val tile = 256
-    private var zoom = 6
-    private var centerLat = 35.0
-    private var centerLon = 105.0
+    private var zoom = 6f
+    private var centerLat = 35.0   // GCJ-02
+    private var centerLon = 105.0  // GCJ-02
     private var trains: List<TrainTrack> = emptyList()
     private val tileCache = HashMap<String, Bitmap?>()
     private var tileFails = 0
     private val fallback get() = tileFails >= 3
+
+    private var userLat: Double? = null   // WGS-84
+    private var userLon: Double? = null   // WGS-84
+    private var userAccuracy = 0f
+    private var userMoved = false
+    private var centeredOnUser = false
+    private var pendingUserCenter = false
 
     /** Set from Compose when a located LBJ row is tapped. */
     var onTrainSelected: ((String) -> Unit)? = null
@@ -65,6 +77,16 @@ class RailMapView @JvmOverloads constructor(
     private val badgeSelectedStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(46, 125, 50); style = Paint.Style.STROKE; strokeWidth = 3f
     }
+    private val tilePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val userPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(21, 101, 192)
+    }
+    private val userHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+    }
+    private val accuracyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(40, 21, 101, 192); style = Paint.Style.FILL
+    }
 
     data class Fix(val lat: Double, val lon: Double, val timeMs: Long)
     data class TrainTrack(val no: String, val fixes: List<Fix>)
@@ -72,13 +94,71 @@ class RailMapView @JvmOverloads constructor(
     fun setTracks(tracks: List<TrainTrack>) {
         val firstData = trains.isEmpty() && tracks.isNotEmpty()
         trains = tracks
-        // Only auto-center on first data.  Recompositions must not fight the
-        // user's pan/zoom or a recenter request from the list.
-        if (firstData) {
+        // Only auto-center on first data, and only while the user has not
+        // moved the map and no phone fix has arrived yet.
+        if (firstData && userLat == null && !userMoved && !centeredOnUser) {
             val newest = tracks.flatMap { it.fixes }.maxByOrNull { it.timeMs }
-            if (newest != null) { centerLat = newest.lat; centerLon = newest.lon }
+            if (newest != null) {
+                val (la, lo) = wgs2gcj(newest.lat, newest.lon)
+                centerLat = la
+                centerLon = lo
+                zoom = zoomForMeters(5000.0, la, height.coerceAtLeast(600))
+            }
         }
         invalidate()
+    }
+
+    /** Phone fix (WGS-84): draw the dot; center once on the first fix. */
+    fun setUserLocation(lat: Double, lon: Double, accuracy: Float) {
+        userLat = lat
+        userLon = lon
+        userAccuracy = accuracy
+        if (!userMoved && !centeredOnUser) {
+            if (height == 0) pendingUserCenter = true else centerOnUser()
+        }
+        invalidate()
+    }
+
+    /** Recenter on the phone fix; returns false when there is no fix yet. */
+    fun recenterOnUser(): Boolean {
+        if (userLat == null || userLon == null) return false
+        userMoved = false
+        centerOnUser()
+        invalidate()
+        return true
+    }
+
+    fun zoomIn() {
+        userMoved = true
+        zoom = (zoom + 1f).coerceAtMost(17f)
+        invalidate()
+    }
+
+    fun zoomOut() {
+        userMoved = true
+        zoom = (zoom - 1f).coerceAtLeast(3f)
+        invalidate()
+    }
+
+    /** Recenter to a 5 km diameter around a train fix (WGS-84). */
+    fun setCenter(lat: Double, lon: Double) {
+        userMoved = true
+        centeredOnUser = true
+        val (la, lo) = wgs2gcj(lat, lon)
+        centerLat = la
+        centerLon = lo
+        zoom = zoomForMeters(5000.0, la, height.coerceAtLeast(600))
+        invalidate()
+    }
+
+    private fun centerOnUser() {
+        val lat = userLat ?: return
+        val lon = userLon ?: return
+        val (la, lo) = wgs2gcj(lat, lon)
+        centerLat = la
+        centerLon = lo
+        zoom = zoomForMeters(5000.0, la, height.coerceAtLeast(600))
+        centeredOnUser = true
     }
 
     // ---- WGS-84 -> GCJ-02 (mirrors js/map.js) ----
@@ -126,24 +206,45 @@ class RailMapView @JvmOverloads constructor(
                "?lang=zh_cn&size=1&scale=1&style=7&x=$tx&y=$ty&z=$z"
     }
 
+    private fun tileZoom(): Int = floor(zoom).toInt().coerceIn(3, 17)
+    private fun tileScale(): Float =
+        2.0.pow((zoom - tileZoom()).toDouble()).toFloat()
+
+    /** Screen zoom that shows `meters` across the view height. */
+    private fun zoomForMeters(meters: Double, lat: Double, viewHeightPx: Int): Float {
+        val mpp = meters / viewHeightPx.coerceAtLeast(1)
+        val z = log2(156543.03392 * cos(lat * PI / 180.0) / mpp)
+        return z.toFloat().coerceIn(3f, 17f)
+    }
+
     private val scrollGesture = GestureDetector(context,
         object : GestureDetector.SimpleOnGestureListener() {
-            override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
-                val c = tileXY(centerLat, centerLon, zoom)
-                val ncx = c.first - dx / tile
-                val ncy = c.second - dy / tile
-                val n = 2.0.pow(zoom.toDouble())
-                val lon = ncx / n * 360 - 180
-                val lat = atan(sinh(PI * (1 - 2 * ncy / n))) * 180 / PI
-                centerLon = lon; centerLat = lat
-                invalidate(); return true
+            override fun onScroll(
+                e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float
+            ): Boolean {
+                userMoved = true
+                val z = tileZoom()
+                val scale = tileScale()
+                val c = tileXY(centerLat, centerLon, z)
+                // distance is previous-current: moving the finger right (negative
+                // distanceX) must move the content right, i.e. decrease the
+                // center tile coordinate.  Hence the plus.
+                val ncx = c.first + distanceX.toDouble() / (tile * scale)
+                val ncy = c.second + distanceY.toDouble() / (tile * scale)
+                val n = 2.0.pow(z.toDouble())
+                centerLon = ncx / n * 360 - 180
+                centerLat = atan(sinh(PI * (1 - 2 * ncy / n))) * 180 / PI
+                invalidate()
+                return true
             }
         })
     private val scaleGesture = ScaleGestureDetector(context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
-                zoom = (zoom + log2(d.scaleFactor)).roundToInt().coerceIn(3, 17)
-                invalidate(); return true
+                userMoved = true
+                zoom = (zoom + log2(d.scaleFactor)).coerceIn(3f, 17f)
+                invalidate()
+                return true
             }
         })
 
@@ -163,50 +264,56 @@ class RailMapView @JvmOverloads constructor(
             }
         })
 
-    /** Recenter to a ~0.4 degree span, matching the iOS RAIL map. */
-    fun setCenter(lat: Double, lon: Double) {
-        if (width > 0) {
-            zoom = (log2(360.0 / 0.4 * width / tile.toDouble())).roundToInt().coerceIn(3, 17)
-        }
-        centerLat = lat
-        centerLon = lon
-        invalidate()
-    }
-
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         scaleGesture.onTouchEvent(e)
-        scrollGesture.onTouchEvent(e)
+        if (e.pointerCount == 1 && !scaleGesture.isInProgress) {
+            scrollGesture.onTouchEvent(e)
+        }
         tapGesture.onTouchEvent(e)
         return true
     }
 
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (pendingUserCenter && userLat != null) {
+            pendingUserCenter = false
+            centerOnUser()
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        canvas.drawColor(Color.rgb(240, 238, 233))
+        canvas.drawColor(Color.rgb(234, 242, 251))
         if (fallback) drawFallback(canvas) else drawTiles(canvas)
+        drawUser(canvas)
         drawTracks(canvas)
     }
 
     private fun drawTiles(canvas: Canvas) {
-        val c = tileXY(centerLat, centerLon, zoom)
-        val w = width; val h = height
-        val x0 = floor(c.first - w / 2.0 / tile).toInt()
-        val x1 = floor(c.first + w / 2.0 / tile).toInt()
-        val y0 = floor(c.second - h / 2.0 / tile).toInt()
-        val y1 = floor(c.second + h / 2.0 / tile).toInt()
+        val z = tileZoom()
+        val scale = tileScale()
+        val tilePx = tile * scale
+        val c = tileXY(centerLat, centerLon, z)
+        val w = width
+        val h = height
+        val x0 = floor(c.first - w / 2.0 / tilePx).toInt()
+        val x1 = floor(c.first + w / 2.0 / tilePx).toInt()
+        val y0 = floor(c.second - h / 2.0 / tilePx).toInt()
+        val y1 = floor(c.second + h / 2.0 / tilePx).toInt()
         for (ty in y0..y1) for (tx in x0..x1) {
-            val key = "$zoom/$tx/$ty"
+            val key = "$z/$tx/$ty"
             var bmp = tileCache[key]
             if (bmp == null && !tileCache.containsKey(key)) {
                 tileCache[key] = null // mark pending
-                FetchTile(key, tileUrl(tx, ty, zoom), this).execute()
+                FetchTile(key, tileUrl(tx, ty, z), this).execute()
             }
-            val left = ((tx - c.first) * tile + w / 2).toFloat()
-            val top = ((ty - c.second) * tile + h / 2).toFloat()
-            if (bmp != null) canvas.drawBitmap(bmp, left, top, null)
-            else {
-                canvas.drawRect(left, top, left + tile, top + tile, labelBg)
+            val left = ((tx - c.first) * tilePx + w / 2).toFloat()
+            val top = ((ty - c.second) * tilePx + h / 2).toFloat()
+            if (bmp != null) {
+                canvas.drawBitmap(bmp, null, RectF(left, top, left + tilePx, top + tilePx), tilePaint)
+            } else {
+                canvas.drawRect(left, top, left + tilePx, top + tilePx, labelBg)
             }
         }
     }
@@ -215,11 +322,31 @@ class RailMapView @JvmOverloads constructor(
         // Plain projected dots/lines only — no tiles. Tracks drawn by drawTracks.
     }
 
+    private fun drawUser(canvas: Canvas) {
+        val lat = userLat ?: return
+        val lon = userLon ?: return
+        val (la, lo) = wgs2gcj(lat, lon)
+        val (x, y) = project(la, lo)
+        if (userAccuracy > 0f) {
+            val z = tileZoom()
+            val scale = tileScale()
+            val mpp = 156543.03392 * cos(la * PI / 180.0) /
+                    (2.0.pow(z.toDouble()) * scale)
+            val r = (userAccuracy / mpp).toFloat().coerceIn(6f, 3000f)
+            canvas.drawCircle(x, y, r, accuracyPaint)
+        }
+        canvas.drawCircle(x, y, 9f, userHalo)
+        canvas.drawCircle(x, y, 6f, userPaint)
+    }
+
+    /** Projection takes GCJ-02 coordinates (the tile space). */
     private fun project(lat: Double, lon: Double): Pair<Float, Float> {
-        val c = tileXY(lat, lon, zoom)
-        val cc = tileXY(centerLat, centerLon, zoom)
-        return (((c.first - cc.first) * tile + width / 2).toFloat() to
-                ((c.second - cc.second) * tile + height / 2).toFloat())
+        val z = tileZoom()
+        val scale = tileScale()
+        val c = tileXY(lat, lon, z)
+        val cc = tileXY(centerLat, centerLon, z)
+        return (((c.first - cc.first) * tile * scale + width / 2).toFloat() to
+                ((c.second - cc.second) * tile * scale + height / 2).toFloat())
     }
 
     private fun drawTracks(canvas: Canvas) {

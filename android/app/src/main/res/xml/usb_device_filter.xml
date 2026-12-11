@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Quansheng UV-K1 / UV-K5 V3 / UV-K10 Pro CDC-ACM: 0x36B7:0xFFFF -->
+    <usb-device vendor-id="14007" product-id="65535" />
+</resources>

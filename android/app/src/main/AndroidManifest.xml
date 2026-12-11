@@ -7,17 +7,19 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
 
-    <!-- BLE (Android 11 and below) + tile downloads -->
+    <!-- BLE (Android 11 and below) + map location -->
     <uses-permission android:name="android.permission.BLUETOOTH" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.INTERNET" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <application
         android:allowBackup="true"
-        android:label="UVK10 RAIL"
+        android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.UVK10Rail"
         android:usesCleartextTraffic="false">
@@ -25,12 +27,19 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:label="UVK10 RAIL"
+            android:label="@string/app_name"
+            android:launchMode="singleTop"
             android:theme="@style/Theme.UVK10Rail">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_device_filter" />
         </activity>
     </application>
 </manifest>

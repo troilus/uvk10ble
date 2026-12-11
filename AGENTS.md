@@ -36,6 +36,44 @@
   会得到 U+FFFD，表现为「线路」栏空白。模拟器的 `mkframe.py` 也必须把 4-bit
   用 BCD 字母表 `0123456789*U -)(` 编码，不能用 `%X`（`A`–`F` 不是合法 BCD 字符）。
 
+## USB Type-C（K1 / K5 V3 / K10 Pro）
+
+- 电台枚举为 CDC-ACM（虚拟串口），**115200 8N1**，VID `0x36B7` / PID `0xFFFF`；
+  K1 与 K10 相同。Android 没有串口 API，`UsbRailLink.kt` 直接驱动 bulk 端点：
+  claim COMM+CDC_DATA 接口、SET_LINE_CODING、DTR/RTS（0x0003）。
+- 帧（`UvVcpProtocol.kt`，照 K1 `App/app/uart.c` 和 tnc `js/vcp.js`）：
+  `AB CD | size u16 LE | XOR(cmd u16 | bodyLen u16 | body | crc16) | DC BA`
+  - `size = 4 + body`，不足偶数补 1 字节；
+  - CRC 是 **CRC-16/0x1021，init 0**（不是 BLE 的 0x8408）；
+  - XOR 表 `16 6C 14 E6 2E 91 0D 40 21 35 D5 40 13 03 E9 80`，
+    从 cmd 到 CRC 全部异或；回复的 CRC 槽是 `FF FF` 占位，靠 footer 校验。
+- 握手 `0x0514`（4 字节时间戳）→ `0x0515`（前 16 字节版本串）。
+  **注意：K1 的 CMD_0514 会关电台背光**（和网页 TNC 一样）。
+- 监视 `0x0740` → `0x0741`，body 与 BLE 的 `0x0741` 完全同构
+  （`[Len][Drops][Mode][Rssi][records]`），所以直接复用
+  `BleProtocol.parseRailBody()`。App 每 200 ms 轮询一次。
+- K10 自定义固件同时接受 K5/XOR 方言；K10 原厂 plain 方言（CRC-8408）不做兼容。
+- 设置页有独立的“蓝牙 / USB Type-C”连接卡片；同一时刻只允许一种传输。
+  插线只刷新设备列表，点“连接 USB”才建立会话；拔线自动断开。
+- 只推私有库 `troilus/uvk10ble`。
+
+## Android UI（2026-12 更新）
+
+- 应用名 `LBJ固件伴侣`（`res/values/strings.xml`），包名仍是
+  `com.troilus.uvk10rail`（保持覆盖安装）。
+- 顶栏只留一个连接状态圆点：绿=已连接、橙=连接中、红=错误、灰=未连接；
+  连接/断开都移到“设置”页。
+- 卡片按 iOS `RailTabView` 对齐：类型标题带图标、车次等宽加粗、两列字段
+  （key 11sp 次要色 / value 12sp semibold）、原始页等宽、低质量/仅原始橙色标记。
+- **仅原始码卡片默认隐藏**（`quality == 2`），设置页开关控制；
+  长按卡片弹确认框删除；清空记录也移到设置页。
+- 地图：拖动方向已修正（`center += distance / (tile * scale)`）；缩放用 Float
+  `zoom` + `floor(zoom)` 瓦片 + `2^(zoom-floor)` 缩放，双指连续；右上角 +/−；
+  手机定位用 `LocationManager`（不依赖 GMS），WGS-84 → GCJ-02 后画蓝点，
+  首次定位居中到 **直径 5 km**；用户拖动/缩放后不再自动回中，右下角定位 FAB 重新居中。
+- 地图中心内部存 **GCJ-02**（高德瓦片坐标系），列车/手机坐标在入口或绘制时转换；
+  否则 5 km 级别会有约 500 m 偏移。
+
 ## RAIL 合并规则（照 K1 `lbj_dual.c`）
 
 - 匹配优先级：8 位车号(reg) → 6 位车次数字(trainKey) → 2 秒内"短块等详情 /

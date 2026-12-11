@@ -1,181 +1,614 @@
 package com.troilus.uvk10rail
 
+import android.Manifest
+import android.app.PendingIntent
 import android.bluetooth.BluetoothDevice
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Train
+import androidx.compose.material.icons.filled.Usb
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+
+private enum class Transport { BLE, USB }
+
+private sealed class LinkState {
+    object Disconnected : LinkState()
+    data class Connecting(val transport: Transport) : LinkState()
+    data class Connected(
+        val transport: Transport,
+        val name: String,
+        val version: String = ""
+    ) : LinkState()
+    data class Error(val message: String) : LinkState()
+}
+
+private data class RailField(val key: String, val value: String)
+
+/** Map recenter request.  seq guards against re-centering on every recomposition. */
+private data class MapCenter(val lat: Double, val lon: Double, val seq: Int)
+
+private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var ble: BleManager
+    private lateinit var usb: UsbRailLink
     private lateinit var repo: RailRepository
-    private var scannedDevices = mutableStateListOf<Pair<String, BluetoothDevice>>()
-    private var showDevices = mutableStateOf(false)
+    private lateinit var settings: SettingsStore
+    private lateinit var location: LocationTracker
+    private lateinit var usbManager: UsbManager
 
-    private val requestPerms = registerForActivityResult(
+    private val scannedDevices = mutableStateListOf<Pair<String, BluetoothDevice>>()
+    private val usbDevices = mutableStateListOf<UsbDevice>()
+    private val showBleDialog = mutableStateOf(false)
+    private val showUsbDialog = mutableStateOf(false)
+    private val pendingDelete = mutableStateOf<RailRecord?>(null)
+
+    private val linkState = MutableStateFlow<LinkState>(LinkState.Disconnected)
+    private val activeTransport = MutableStateFlow<Transport?>(null)
+    private var pendingUsb: UsbDevice? = null
+
+    private fun usbPermissionAction(): String = "$packageName.USB_PERMISSION"
+
+    private val blePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
-        if (result.values.all { it }) startScan() else
-            Toast.makeText(this, "需要蓝牙权限才能连接电台", Toast.LENGTH_LONG).show()
+        if (result.values.all { it }) startScan()
+        else toast("需要蓝牙权限才能连接电台")
+    }
+
+    private val locationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        if (result.values.any { it }) location.start()
+        else toast("未授权定位，地图不会自动居中")
+    }
+
+    private val usbReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                usbPermissionAction() -> {
+                    val granted = intent.getBooleanExtra(
+                        UsbManager.EXTRA_PERMISSION_GRANTED, false
+                    )
+                    val device = getUsbDevice(intent) ?: pendingUsb
+                    pendingUsb = null
+                    if (granted && device != null) {
+                        connectUsbNow(device)
+                    } else {
+                        linkState.value = LinkState.Error("USB 权限被拒绝")
+                        activeTransport.value = null
+                    }
+                }
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> refreshUsbDevices()
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    refreshUsbDevices()
+                    if (activeTransport.value == Transport.USB) {
+                        activeTransport.value = null
+                        usb.disconnect()
+                        linkState.value = LinkState.Disconnected
+                    }
+                }
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ble = BleManager(applicationContext)
-        repo = RailRepository(applicationContext)
+        enableEdgeToEdge()
 
-        // Consume decoded frames: 0x0744 push and 0x0741 poll reply both carry
-        // the same rail body; feed everything into the repository.
-        lifecycleScope.launch {
-            ble.frames.collect { f ->
-                if (f.cmd == BleProtocol.IND_RAIL_PUSH || f.cmd == BleProtocol.REP_RAIL_POLL) {
-                    repo.ingest(BleProtocol.parseRailBody(f.body))
-                }
-            }
-        }
+        ble = BleManager(applicationContext)
+        usb = UsbRailLink(applicationContext)
+        repo = RailRepository(applicationContext)
+        settings = SettingsStore(applicationContext)
+        location = LocationTracker(applicationContext)
+        usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
+
+        registerUsbReceiver()
+        refreshUsbDevices()
+        if (location.hasPermission()) location.start()
+        collectFlows()
 
         setContent {
-            MaterialTheme {
+            LbjTheme {
+                val link by linkState.collectAsState()
+                val showRawOnly by settings.showRawOnly.collectAsState()
+                val fix by location.fix.collectAsState()
+
                 RailScreen(
                     repo = repo,
-                    bleState = ble.state.collectAsState().value,
-                    showDevices = showDevices.value,
-                    devices = scannedDevices.toList(),
-                    onScan = { ensurePermissionsThenScan() },
-                    onPoll = { lifecycleScope.launch { try { ble.pollRail() } catch (_: Exception) {} } },
+                    linkState = link,
+                    showRawOnly = showRawOnly,
+                    bleDevices = scannedDevices.toList(),
+                    usbDevices = usbDevices.toList(),
+                    showBleDialog = showBleDialog.value,
+                    showUsbDialog = showUsbDialog.value,
+                    pendingDelete = pendingDelete.value,
+                    userFix = fix,
+                    onOpenBle = ::openBleDialog,
+                    onOpenUsb = {
+                        refreshUsbDevices()
+                        showUsbDialog.value = true
+                    },
+                    onDismissBle = {
+                        showBleDialog.value = false
+                        ble.stopScan()
+                    },
+                    onDismissUsb = { showUsbDialog.value = false },
+                    onConnectBle = ::connectBle,
+                    onConnectUsb = ::connectUsb,
+                    onDisconnect = ::disconnectActive,
+                    onToggleRawOnly = { settings.setShowRawOnly(it) },
                     onClear = { repo.clear() },
-                    onConnect = { connect(it) },
-                    onDismissDevices = { showDevices.value = false }
+                    onDeleteRequest = { pendingDelete.value = it },
+                    onDeleteConfirm = {
+                        pendingDelete.value?.let { repo.delete(it.id) }
+                        pendingDelete.value = null
+                    },
+                    onDeleteCancel = { pendingDelete.value = null },
+                    onRequestLocation = ::ensureLocation
                 )
             }
         }
     }
 
-    private fun ensurePermissionsThenScan() {
+    override fun onResume() {
+        super.onResume()
+        refreshUsbDevices()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        refreshUsbDevices()
+    }
+
+    override fun onDestroy() {
+        try { unregisterReceiver(usbReceiver) } catch (_: Exception) { }
+        location.stop()
+        usb.close()
+        ble.disconnect()
+        super.onDestroy()
+    }
+
+    private fun collectFlows() {
+        lifecycleScope.launch {
+            ble.frames.collect { f ->
+                if (f.cmd == BleProtocol.IND_RAIL_PUSH ||
+                    f.cmd == BleProtocol.REP_RAIL_POLL
+                ) {
+                    repo.ingest(BleProtocol.parseRailBody(f.body))
+                }
+            }
+        }
+        lifecycleScope.launch {
+            usb.bodies.collect { repo.ingest(it) }
+        }
+        lifecycleScope.launch {
+            ble.state.collect { s ->
+                if (activeTransport.value == Transport.BLE) {
+                    when (s) {
+                        is BleManager.BleState.Error -> {
+                            linkState.value = LinkState.Error(s.message)
+                            activeTransport.value = null
+                        }
+                        is BleManager.BleState.Disconnected -> {
+                            if (linkState.value !is LinkState.Error) {
+                                linkState.value = LinkState.Disconnected
+                            }
+                            activeTransport.value = null
+                        }
+                        else -> { }
+                    }
+                }
+            }
+        }
+        lifecycleScope.launch {
+            usb.state.collect { s ->
+                if (activeTransport.value == Transport.USB) {
+                    when (s) {
+                        is UsbRailLink.UsbState.Connected -> {
+                            linkState.value = LinkState.Connected(
+                                Transport.USB, s.deviceName, s.version
+                            )
+                        }
+                        is UsbRailLink.UsbState.Error -> {
+                            linkState.value = LinkState.Error(s.message)
+                            activeTransport.value = null
+                        }
+                        is UsbRailLink.UsbState.Disconnected -> {
+                            if (linkState.value !is LinkState.Error) {
+                                linkState.value = LinkState.Disconnected
+                            }
+                            activeTransport.value = null
+                        }
+                        else -> { }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun registerUsbReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(usbPermissionAction())
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
+        ContextCompat.registerReceiver(
+            this, usbReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    private fun refreshUsbDevices() {
+        val list = usb.devices().filter { usb.looksLikeSerial(it) }
+        usbDevices.clear()
+        usbDevices.addAll(list)
+    }
+
+    private fun openBleDialog() {
         val needed = ble.requiredPermissions().filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
-        if (needed.isNotEmpty()) requestPerms.launch(needed.toTypedArray())
-        else startScan()
+        if (needed.isNotEmpty()) {
+            blePermissionLauncher.launch(needed.toTypedArray())
+        } else {
+            startScan()
+        }
     }
 
     private fun startScan() {
-        showDevices.value = true
+        showBleDialog.value = true
         scannedDevices.clear()
         ble.startScan { dev ->
-            val name = try { dev.name ?: "未知设备" } catch (e: Exception) { "未知设备" }
-            if (scannedDevices.none { it.first == name } && scannedDevices.size < 30) {
+            val name = try { dev.name ?: "未知设备" } catch (_: Exception) { "未知设备" }
+            val address = try { dev.address } catch (_: Exception) { name }
+            if (scannedDevices.none { it.second.address == address } &&
+                scannedDevices.size < 30
+            ) {
                 scannedDevices.add(name to dev)
             }
         }
     }
 
-    private fun connect(device: BluetoothDevice) {
-        showDevices.value = false
+    private fun connectBle(device: BluetoothDevice) {
+        showBleDialog.value = false
+        ble.stopScan()
+        activeTransport.value = null
+        usb.disconnect()
+        val name = try { device.name ?: "蓝牙电台" } catch (_: Exception) { "蓝牙电台" }
         ble.connect(device)
+        activeTransport.value = Transport.BLE
+        linkState.value = LinkState.Connecting(Transport.BLE)
+
         lifecycleScope.launch {
-            while (ble.state.value !is BleManager.BleState.Connected) delay(200)
-            try { ble.handshake() } catch (_: Exception) {}
-            while (ble.state.value is BleManager.BleState.Connected) {
-                delay(2000)
-                try { ble.pollRail() } catch (_: Exception) {}
+            val result = withTimeoutOrNull(15_000) {
+                ble.state.first {
+                    it is BleManager.BleState.Connected ||
+                    it is BleManager.BleState.Error
+                }
+            }
+            when (result) {
+                is BleManager.BleState.Connected -> {
+                    try { ble.handshake() } catch (_: Exception) { }
+                    linkState.value = LinkState.Connected(Transport.BLE, name)
+                    while (activeTransport.value == Transport.BLE &&
+                        ble.state.value is BleManager.BleState.Connected
+                    ) {
+                        delay(2000)
+                        try { ble.pollRail() } catch (_: Exception) { }
+                    }
+                    if (activeTransport.value == Transport.BLE) {
+                        activeTransport.value = null
+                        linkState.value = LinkState.Disconnected
+                    }
+                }
+                is BleManager.BleState.Error -> {
+                    linkState.value = LinkState.Error(result.message)
+                    activeTransport.value = null
+                }
+                else -> {
+                    linkState.value = LinkState.Error("蓝牙连接超时")
+                    activeTransport.value = null
+                }
             }
         }
     }
-}
 
-/** Map recenter request.  seq guards against re-centering on every recomposition. */
-private data class MapCenter(val lat: Double, val lon: Double, val seq: Int)
+    private fun connectUsb(device: UsbDevice) {
+        showUsbDialog.value = false
+        if (!usbManager.hasPermission(device)) {
+            pendingUsb = device
+            linkState.value = LinkState.Connecting(Transport.USB)
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_MUTABLE
+            } else {
+                0
+            }
+            val pi = PendingIntent.getBroadcast(
+                this, 1,
+                Intent(usbPermissionAction()).setPackage(packageName),
+                flags
+            )
+            usbManager.requestPermission(device, pi)
+            return
+        }
+        connectUsbNow(device)
+    }
+
+    private fun connectUsbNow(device: UsbDevice) {
+        activeTransport.value = null
+        ble.disconnect()
+        usb.connect(device)
+        activeTransport.value = Transport.USB
+        linkState.value = LinkState.Connecting(Transport.USB)
+    }
+
+    private fun disconnectActive() {
+        val transport = activeTransport.value
+        activeTransport.value = null
+        when (transport) {
+            Transport.BLE -> ble.disconnect()
+            Transport.USB -> usb.disconnect()
+            null -> { }
+        }
+        linkState.value = LinkState.Disconnected
+    }
+
+    private fun ensureLocation() {
+        if (location.hasPermission()) {
+            location.start()
+            return
+        }
+        val needed = arrayOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ).filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (needed.isNotEmpty()) {
+            locationPermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    private fun getUsbDevice(intent: Intent): UsbDevice? =
+        if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+        }
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RailScreen(
+private fun RailScreen(
     repo: RailRepository,
-    bleState: BleManager.BleState,
-    showDevices: Boolean,
-    devices: List<Pair<String, BluetoothDevice>>,
-    onScan: () -> Unit,
-    onPoll: () -> Unit,
+    linkState: LinkState,
+    showRawOnly: Boolean,
+    bleDevices: List<Pair<String, BluetoothDevice>>,
+    usbDevices: List<UsbDevice>,
+    showBleDialog: Boolean,
+    showUsbDialog: Boolean,
+    pendingDelete: RailRecord?,
+    userFix: LocationTracker.Fix?,
+    onOpenBle: () -> Unit,
+    onOpenUsb: () -> Unit,
+    onDismissBle: () -> Unit,
+    onDismissUsb: () -> Unit,
+    onConnectBle: (BluetoothDevice) -> Unit,
+    onConnectUsb: (UsbDevice) -> Unit,
+    onDisconnect: () -> Unit,
+    onToggleRawOnly: (Boolean) -> Unit,
     onClear: () -> Unit,
-    onConnect: (BluetoothDevice) -> Unit,
-    onDismissDevices: () -> Unit
+    onDeleteRequest: (RailRecord) -> Unit,
+    onDeleteConfirm: () -> Unit,
+    onDeleteCancel: () -> Unit,
+    onRequestLocation: () -> Unit
 ) {
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var locationAsked by rememberSaveable { mutableStateOf(false) }
     val records by repo.records.collectAsState()
     val version by repo.version.collectAsState()
     var mapCenter by remember { mutableStateOf<MapCenter?>(null) }
     var centerSeq by remember { mutableIntStateOf(0) }
 
-    if (showDevices) {
+    LaunchedEffect(tab) {
+        if (tab == 1 && !locationAsked) {
+            locationAsked = true
+            onRequestLocation()
+        }
+    }
+
+    if (showBleDialog) {
         AlertDialog(
-            onDismissRequest = onDismissDevices,
-            title = { Text("选择电台") },
+            onDismissRequest = onDismissBle,
+            title = { Text("选择蓝牙电台") },
             text = {
-                if (devices.isEmpty()) Text("扫描中…")
-                else LazyColumn {
-                    items(devices) { (name, dev) ->
-                        TextButton(onClick = { onConnect(dev) }) {
-                            Text(name, Modifier.fillMaxWidth())
+                if (bleDevices.isEmpty()) {
+                    Text("扫描中…")
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                        items(bleDevices) { (name, dev) ->
+                            TextButton(onClick = { onConnectBle(dev) }) {
+                                Text(name, Modifier.fillMaxWidth())
+                            }
                         }
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = onDismissDevices) { Text("取消") } }
+            confirmButton = {
+                TextButton(onClick = onDismissBle) { Text("取消") }
+            }
+        )
+    }
+
+    if (showUsbDialog) {
+        AlertDialog(
+            onDismissRequest = onDismissUsb,
+            title = { Text("选择 USB 电台") },
+            text = {
+                if (usbDevices.isEmpty()) {
+                    Text(
+                        "未检测到 USB 电台。\n请用 Type-C 数据线连接，并在手机上打开 OTG。"
+                    )
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                        items(usbDevices) { dev ->
+                            TextButton(onClick = { onConnectUsb(dev) }) {
+                                Text(usbDeviceName(dev), Modifier.fillMaxWidth())
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = onDismissUsb) { Text("取消") }
+            }
+        )
+    }
+
+    val deleting = pendingDelete
+    if (deleting != null) {
+        AlertDialog(
+            onDismissRequest = onDeleteCancel,
+            title = { Text("删除记录") },
+            text = { Text("确定删除 ${deleting.displayTrain} 这条记录？") },
+            confirmButton = {
+                TextButton(onClick = onDeleteConfirm) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = onDeleteCancel) { Text("取消") }
+            }
         )
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("列车预警|车次号校核") },
-                actions = {
-                    Text(
-                        when (bleState) {
-                            is BleManager.BleState.Connected -> "●"
-                            is BleManager.BleState.Connecting -> "◌"
-                            is BleManager.BleState.Scanning -> "◌"
-                            is BleManager.BleState.Error -> "⚠"
-                            else -> "○"
-                        },
-                        color = if (bleState is BleManager.BleState.Connected) Color.Green
-                                else MaterialTheme.colorScheme.outline,
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    IconButton(onClick = onScan) { Text("连") }
-                    IconButton(onClick = onPoll) { Text("刷") }
-                }
+                title = { Text("LBJ固件伴侣", fontWeight = FontWeight.SemiBold) },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = Color.White,
+                    titleContentColor = Color(0xFF1565C0)
+                ),
+                actions = { LinkDot(linkState) }
             )
         }
     ) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize()) {
-            TabRow(selectedTabIndex = tab) {
+        Column(
+            Modifier
+                .padding(pad)
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+        ) {
+            TabRow(
+                selectedTabIndex = tab,
+                containerColor = Color.White,
+                contentColor = MaterialTheme.colorScheme.primary
+            ) {
                 Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("记录") })
                 Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("地图") })
+                Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("设置") })
             }
             when (tab) {
                 0 -> RailListSub(
                     records = records,
-                    onClear = onClear,
+                    showRawOnly = showRawOnly,
                     onJumpToMap = { rec ->
                         val lat = rec.latitude
                         val lon = rec.longitude
@@ -184,19 +617,258 @@ fun RailScreen(
                             mapCenter = MapCenter(lat, lon, centerSeq)
                             tab = 1
                         }
-                    }
+                    },
+                    onDeleteRequest = onDeleteRequest
                 )
                 1 -> RailMapSub(
                     records = records,
                     version = version,
-                    centerRequest = mapCenter
+                    centerRequest = mapCenter,
+                    userFix = userFix,
+                    onRequestLocation = onRequestLocation
+                )
+                else -> SettingsSub(
+                    linkState = linkState,
+                    showRawOnly = showRawOnly,
+                    onOpenBle = onOpenBle,
+                    onOpenUsb = onOpenUsb,
+                    onDisconnect = onDisconnect,
+                    onToggleRawOnly = onToggleRawOnly,
+                    onClear = onClear
                 )
             }
         }
     }
 }
 
-private data class RailField(val key: String, val value: String)
+@Composable
+private fun LinkDot(state: LinkState) {
+    val color = when (state) {
+        is LinkState.Connected -> Color(0xFF2E7D32)
+        is LinkState.Connecting -> Color(0xFFFB8C00)
+        is LinkState.Error -> Color(0xFFC62828)
+        else -> Color(0xFFB0BEC5)
+    }
+    Box(
+        Modifier
+            .padding(end = 16.dp)
+            .size(12.dp)
+            .clip(CircleShape)
+            .background(color)
+    )
+}
+
+@Composable
+private fun RailListSub(
+    records: List<RailRecord>,
+    showRawOnly: Boolean,
+    onJumpToMap: (RailRecord) -> Unit,
+    onDeleteRequest: (RailRecord) -> Unit
+) {
+    val visible = remember(records, showRawOnly) {
+        if (showRawOnly) records else records.filter { it.quality != 2 }
+    }
+    if (visible.isEmpty()) {
+        Box(Modifier.fillMaxSize(), Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(
+                    Icons.Filled.Train,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.size(44.dp)
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    if (records.isEmpty()) {
+                        "暂无列车预警/车次号校核记录\n连接蓝牙或 USB 后实时出现"
+                    } else {
+                        "仅原始码记录已隐藏\n可在设置中打开"
+                    },
+                    color = MaterialTheme.colorScheme.outline,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
+        }
+        return
+    }
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 6.dp)
+    ) {
+        items(visible, key = { it.id }) { r ->
+            RailCard(r, onJumpToMap, onDeleteRequest)
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RailCard(
+    rec: RailRecord,
+    onJumpToMap: (RailRecord) -> Unit,
+    onDeleteRequest: (RailRecord) -> Unit
+) {
+    val isLbj = rec.kind == RailRecord.Kind.LBJ
+    val located = isLbj && rec.latitude != null && rec.longitude != null
+    Card(
+        modifier = Modifier
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = { if (located) onJumpToMap(rec) },
+                onLongClick = { onDeleteRequest(rec) }
+            ),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+        border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = if (isLbj) Icons.Filled.Train else Icons.Filled.GraphicEq,
+                    contentDescription = null,
+                    tint = if (isLbj) Color(0xFF1565C0) else Color(0xFF6A1B9A),
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    if (isLbj) "列车预警" else "车次号校核",
+                    color = if (isLbj) Color(0xFF1565C0) else Color(0xFF6A1B9A),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (rec.quality == 1) {
+                    Badge("低质量")
+                } else if (rec.quality == 2) {
+                    Badge("仅原始")
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    timeFormat.format(Date(rec.timeMs)),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.outline
+                )
+                if (rec.rssi > -128) {
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "${rec.rssi}dBm",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    rec.displayTrain,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace
+                )
+                if (isLbj && rec.direction != "--") {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        rec.direction,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                }
+                if (rec.trainType.isNotEmpty()) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        rec.trainType,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                }
+                if (rec.speed != "-") {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "${rec.speed} km/h",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                }
+                if (located) {
+                    Spacer(Modifier.width(6.dp))
+                    Icon(
+                        Icons.Filled.LocationOn,
+                        contentDescription = null,
+                        tint = Color(0xFF2E7D32),
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            val fields = railFields(rec)
+            val mid = (fields.size + 1) / 2
+            Row(Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
+                    fields.take(mid).forEach { FieldRow(it) }
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    fields.drop(mid).forEach { FieldRow(it) }
+                }
+            }
+            if (rec.rawBlocks.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "原始",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.outline
+                )
+                rec.rawBlocks.forEach { page ->
+                    Text(
+                        page,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.outline,
+                        lineHeight = 14.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Badge(text: String) {
+    Text(
+        text,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = Color(0xFFFB8C00),
+        modifier = Modifier.padding(start = 6.dp)
+    )
+}
+
+@Composable
+private fun FieldRow(field: RailField) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 1.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            field.key,
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.outline
+        )
+        Spacer(Modifier.weight(1f))
+        Text(
+            if (field.value.isEmpty()) "--" else field.value,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
 
 /** Port of iOS RailTabView.railFields(_:) — the two-column field grid. */
 private fun railFields(rec: RailRecord): List<RailField> {
@@ -211,8 +883,9 @@ private fun railFields(rec: RailRecord): List<RailField> {
             RailField("机车号", if (rec.locoNo > 0) rec.locoNo.toString() else "--"),
             RailField("公里标", rec.kmPost),
             RailField("总重", if (rec.weight > 0) "${rec.weight}t" else "--"),
-            RailField("计长", if (rec.length10 > 0)
-                String.format(Locale.US, "%.1f", rec.length10 / 10.0) else "--"),
+            RailField("计长", if (rec.length10 > 0) {
+                String.format(Locale.US, "%.1f", rec.length10 / 10.0)
+            } else "--"),
             RailField("辆数", if (rec.cars > 0) rec.cars.toString() else "--"),
             RailField("车站", "${rec.station}${if (rec.stationExt > 0) "/${rec.stationExt}" else ""}"),
             RailField("区间", rec.section.toString()),
@@ -234,155 +907,329 @@ private fun railFields(rec: RailRecord): List<RailField> {
 }
 
 @Composable
-private fun RailFieldRow(f: RailField) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(f.key, color = MaterialTheme.colorScheme.outline,
-            style = MaterialTheme.typography.bodySmall)
-        Spacer(Modifier.weight(1f))
-        Text(if (f.value.isEmpty()) "--" else f.value,
-            style = MaterialTheme.typography.bodySmall,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-}
-
-@Composable
-fun RailListSub(records: List<RailRecord>, onClear: () -> Unit, onJumpToMap: (RailRecord) -> Unit) {
-    if (records.isEmpty()) {
-        Box(Modifier.fillMaxSize(), Alignment.Center) {
-            Text("暂无列车预警/车次号校核记录\n连接蓝牙后实时出现",
-                color = MaterialTheme.colorScheme.outline)
-        }
-        return
-    }
-    Column {
-        Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.End) {
-            TextButton(onClick = onClear) { Text("清空") }
-        }
-        LazyColumn(Modifier.fillMaxSize()) {
-            items(records, key = { it.id }) { r ->
-                val located = r.kind == RailRecord.Kind.LBJ &&
-                        r.latitude != null && r.longitude != null
-                Card(Modifier
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                    .fillMaxWidth()
-                    .then(if (located) Modifier.clickable { onJumpToMap(r) } else Modifier)
-                ) {
-                    Column(Modifier.padding(12.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                if (r.kind == RailRecord.Kind.LBJ) "列车预警" else "车次号校核",
-                                color = if (r.kind == RailRecord.Kind.LBJ) Color(0xFF1565C0)
-                                        else Color(0xFF6A1B9A),
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                            if (r.quality == 1) {
-                                Spacer(Modifier.width(6.dp))
-                                Text("低质量", color = Color(0xFFFF8F00),
-                                    style = MaterialTheme.typography.bodySmall)
-                            } else if (r.quality == 2) {
-                                Spacer(Modifier.width(6.dp))
-                                Text("仅原始", color = Color(0xFFFF8F00),
-                                    style = MaterialTheme.typography.bodySmall)
-                            }
-                            Spacer(Modifier.weight(1f))
-                            Text(java.text.SimpleDateFormat("HH:mm:ss", Locale.getDefault())
-                                .format(java.util.Date(r.timeMs)),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.outline)
-                            if (r.rssi > -128) {
-                                Spacer(Modifier.width(4.dp))
-                                Text("${r.rssi}dBm", style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.outline)
-                            }
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(r.displayTrain, style = MaterialTheme.typography.titleMedium)
-                            if (r.kind == RailRecord.Kind.LBJ && r.direction != "--") {
-                                Spacer(Modifier.width(6.dp))
-                                Text(r.direction, color = MaterialTheme.colorScheme.outline,
-                                    style = MaterialTheme.typography.bodyMedium)
-                            }
-                            if (r.trainType.isNotEmpty()) {
-                                Spacer(Modifier.width(6.dp))
-                                Text(r.trainType, color = MaterialTheme.colorScheme.outline,
-                                    style = MaterialTheme.typography.bodyMedium)
-                            }
-                            if (r.speed != "-") {
-                                Spacer(Modifier.width(6.dp))
-                                Text("${r.speed} km/h", color = MaterialTheme.colorScheme.outline,
-                                    style = MaterialTheme.typography.bodyMedium)
-                            }
-                            if (located) {
-                                Spacer(Modifier.width(6.dp))
-                                Text("●", color = Color(0xFF2E7D32),
-                                    style = MaterialTheme.typography.bodyMedium)
-                            }
-                        }
-                        val fields = railFields(r)
-                        val mid = (fields.size + 1) / 2
-                        Row(Modifier.fillMaxWidth().padding(top = 6.dp)) {
-                            Column(Modifier.weight(1f)) {
-                                fields.take(mid).forEach { RailFieldRow(it) }
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            Column(Modifier.weight(1f)) {
-                                fields.drop(mid).forEach { RailFieldRow(it) }
-                            }
-                        }
-                        if (r.rawBlocks.isNotEmpty()) {
-                            Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
-                                Text("原始", color = MaterialTheme.colorScheme.outline,
-                                    style = MaterialTheme.typography.bodySmall)
-                                r.rawBlocks.forEach { page ->
-                                    Text(page, style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.outline)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RailMapSub(records: List<RailRecord>, version: Int, centerRequest: MapCenter?) {
+private fun RailMapSub(
+    records: List<RailRecord>,
+    version: Int,
+    centerRequest: MapCenter?,
+    userFix: LocationTracker.Fix?,
+    onRequestLocation: () -> Unit
+) {
     var selectedTrain by remember { mutableStateOf<String?>(null) }
+    var mapView by remember { mutableStateOf<RailMapView?>(null) }
+    val context = LocalContext.current
     val tracks = remember(records, version) {
-        records.filter { it.kind == RailRecord.Kind.LBJ &&
-                it.latitude != null && it.longitude != null }
-            .groupBy { it.displayTrain }
-            .map { (no, list) ->
-                RailMapView.TrainTrack(no, list.sortedBy { it.timeMs }.map {
+        records.filter {
+            it.kind == RailRecord.Kind.LBJ && it.latitude != null && it.longitude != null
+        }.groupBy { it.displayTrain }.map { (no, list) ->
+            RailMapView.TrainTrack(
+                no,
+                list.sortedBy { it.timeMs }.map {
                     RailMapView.Fix(it.latitude!!, it.longitude!!, it.timeMs)
-                })
-            }
+                }
+            )
+        }
+    }
+    LaunchedEffect(tracks) {
+        if (selectedTrain != null && tracks.none { it.no == selectedTrain }) {
+            selectedTrain = null
+        }
     }
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f)) {
-            AndroidView(factory = { ctx -> RailMapView(ctx) }, modifier = Modifier.fillMaxSize()) { view ->
+            AndroidView(
+                factory = { ctx -> RailMapView(ctx).also { mapView = it } },
+                modifier = Modifier.fillMaxSize()
+            ) { view ->
                 view.setTracks(tracks)
                 view.onTrainSelected = { selectedTrain = it }
+                if (userFix != null) {
+                    view.setUserLocation(userFix.lat, userFix.lon, userFix.accuracy)
+                }
                 if (centerRequest != null && view.appliedCenterSeq != centerRequest.seq) {
                     view.setCenter(centerRequest.lat, centerRequest.lon)
                     view.appliedCenterSeq = centerRequest.seq
                 }
             }
+            Column(
+                Modifier.align(Alignment.TopEnd).padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SmallFloatingActionButton(
+                    onClick = { mapView?.zoomIn() },
+                    containerColor = Color.White,
+                    contentColor = Color(0xFF1565C0)
+                ) { Icon(Icons.Filled.Add, contentDescription = "放大") }
+                SmallFloatingActionButton(
+                    onClick = { mapView?.zoomOut() },
+                    containerColor = Color.White,
+                    contentColor = Color(0xFF1565C0)
+                ) { Icon(Icons.Filled.Remove, contentDescription = "缩小") }
+            }
+            FloatingActionButton(
+                onClick = {
+                    onRequestLocation()
+                    if (mapView?.recenterOnUser() != true) {
+                        Toast.makeText(context, "正在获取定位…", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+                containerColor = Color(0xFF1565C0),
+                contentColor = Color.White
+            ) { Icon(Icons.Filled.MyLocation, contentDescription = "定位") }
             if (tracks.isEmpty()) {
-                Text("暂无列车定位（仅列车预警详情含经纬度）",
+                Text(
+                    "暂无列车定位（仅列车预警详情含经纬度）",
                     color = MaterialTheme.colorScheme.outline,
                     style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp))
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp)
+                )
             }
         }
         if (selectedTrain != null) {
-            Row(Modifier.fillMaxWidth().padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth().padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text("已选：$selectedTrain", style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.weight(1f))
                 TextButton(onClick = { selectedTrain = null }) { Text("关闭") }
             }
         }
     }
+}
+
+@Composable
+private fun SettingsSub(
+    linkState: LinkState,
+    showRawOnly: Boolean,
+    onOpenBle: () -> Unit,
+    onOpenUsb: () -> Unit,
+    onDisconnect: () -> Unit,
+    onToggleRawOnly: (Boolean) -> Unit,
+    onClear: () -> Unit
+) {
+    var confirmClear by remember { mutableStateOf(false) }
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text("清空记录") },
+            text = { Text("确定清空全部列车预警/车次号校核记录？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClear = false
+                    onClear()
+                }) { Text("清空") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) { Text("取消") }
+            }
+        )
+    }
+    LazyColumn(
+        Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item { SectionTitle("连接") }
+        val linkError = linkState as? LinkState.Error
+        if (linkError != null) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFFEBEE)),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        linkError.message,
+                        color = Color(0xFFB3261E),
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+        }
+        item {
+            ConnectionCard(
+                "蓝牙", "BLE 0xFF12 · K10 Pro",
+                linkState, Transport.BLE, onOpenBle, onDisconnect
+            )
+        }
+        item {
+            ConnectionCard(
+                "USB Type-C", "CDC 115200 · K1 / K5 V3 / K10 Pro",
+                linkState, Transport.USB, onOpenUsb, onDisconnect
+            )
+        }
+        item { SectionTitle("显示") }
+        item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("显示仅原始码卡片", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "关闭后只显示含短报文或详情的记录",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                    }
+                    Switch(checked = showRawOnly, onCheckedChange = onToggleRawOnly)
+                }
+            }
+        }
+        item {
+            OutlinedButton(
+                onClick = { confirmClear = true },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("清空全部记录") }
+        }
+        item { SectionTitle("关于") }
+        item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Column(
+                    Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text("LBJ固件伴侣 1.1", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "K1 / K5 V3 走 USB Type-C；K10 Pro 可走蓝牙或 USB。",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                    Text(
+                        "固件需支持 0x0740 RAIL 监视。",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(
+        text,
+        fontSize = 14.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.primary
+    )
+}
+
+@Composable
+private fun ConnectionCard(
+    title: String,
+    subtitle: String,
+    linkState: LinkState,
+    transport: Transport,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit
+) {
+    val connected = linkState as? LinkState.Connected
+    val active = connected?.transport == transport
+    val connecting = linkState is LinkState.Connecting &&
+            linkState.transport == transport
+    val otherActive = connected != null && !active
+    val otherBusy = otherActive ||
+            (linkState is LinkState.Connecting && linkState.transport != transport)
+    val status = when {
+        active && connected != null -> buildString {
+            append(connected.name)
+            if (connected.version.isNotEmpty()) append(" · ").append(connected.version)
+        }
+        connecting -> "连接中…"
+        else -> "未连接"
+    }
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = if (transport == Transport.BLE) {
+                        Icons.Filled.Bluetooth
+                    } else {
+                        Icons.Filled.Usb
+                    },
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(title, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        status,
+                        fontSize = 12.sp,
+                        color = if (active) Color(0xFF2E7D32)
+                        else MaterialTheme.colorScheme.outline
+                    )
+                }
+                if (active || connecting) {
+                    Button(onClick = onDisconnect) { Text("断开") }
+                } else {
+                    Button(onClick = onConnect, enabled = !otherBusy) {
+                        Text("连接")
+                    }
+                }
+            }
+            Text(
+                subtitle,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.outline,
+                modifier = Modifier.padding(top = 6.dp)
+            )
+            if (otherBusy) {
+                Text(
+                    if (otherActive) "请先断开当前连接" else "另一种连接正在建立…",
+                    fontSize = 12.sp,
+                    color = Color(0xFFFB8C00),
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+private fun usbDeviceName(device: UsbDevice): String = try {
+    device.productName?.takeIf { it.isNotBlank() }
+        ?: String.format(
+            Locale.US, "USB %04X:%04X",
+            device.vendorId, device.productId
+        )
+} catch (_: Exception) {
+    String.format(Locale.US, "USB %04X:%04X", device.vendorId, device.productId)
+}
+
+private val BlueWhiteScheme = lightColorScheme(
+    primary = Color(0xFF1565C0),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFD6E4FF),
+    onPrimaryContainer = Color(0xFF0D3C7A),
+    secondary = Color(0xFF4A6FA5),
+    onSecondary = Color.White,
+    background = Color(0xFFF7F9FC),
+    onBackground = Color(0xFF1A1C1E),
+    surface = Color.White,
+    onSurface = Color(0xFF1A1C1E),
+    surfaceVariant = Color(0xFFEDF2F9),
+    onSurfaceVariant = Color(0xFF44546A),
+    outline = Color(0xFF8FA3B8),
+    error = Color(0xFFB3261E),
+    onError = Color.White
+)
+
+@Composable
+private fun LbjTheme(content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = BlueWhiteScheme, content = content)
 }
