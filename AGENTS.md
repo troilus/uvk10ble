@@ -63,6 +63,10 @@
   `com.troilus.uvk10rail`（保持覆盖安装）。
 - 顶栏只留一个连接状态圆点：绿=已连接、橙=连接中、红=错误、灰=未连接；
   连接/断开都移到“设置”页。
+- **`TabRow` 必须放在 `Scaffold` 的 `topBar` 里**（和 `TopAppBar` 同一个
+  `Column`），不能放进内容 `Column`：地图是原生 `AndroidView`，绘制层级在
+  Compose 内容之上，放进内容区会把三个标签盖住（0.0.2 修）。地图容器再加
+  `clipToBounds()` 兜底。
 - 卡片按 iOS `RailTabView` 对齐：类型标题带图标、车次等宽加粗、两列字段
   （key 11sp 次要色 / value 12sp semibold）、原始页等宽、低质量/仅原始橙色标记。
 - **仅原始码卡片默认隐藏**（`quality == 2`），设置页开关控制；

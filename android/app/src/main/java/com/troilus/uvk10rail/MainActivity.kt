@@ -79,6 +79,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -580,14 +581,28 @@ private fun RailScreen(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = { Text("LBJ固件伴侣", fontWeight = FontWeight.SemiBold) },
-                colors = TopAppBarDefaults.topAppBarColors(
+            // The map is a native AndroidView and is drawn above all Compose
+            // content.  Keep the TabRow inside the Scaffold top bar (outside
+            // the content area) so the map can never cover the three tabs.
+            Column(Modifier.background(Color.White)) {
+                TopAppBar(
+                    title = { Text("LBJ固件伴侣", fontWeight = FontWeight.SemiBold) },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = Color.White,
+                        titleContentColor = Color(0xFF1565C0)
+                    ),
+                    actions = { LinkDot(linkState) }
+                )
+                TabRow(
+                    selectedTabIndex = tab,
                     containerColor = Color.White,
-                    titleContentColor = Color(0xFF1565C0)
-                ),
-                actions = { LinkDot(linkState) }
-            )
+                    contentColor = MaterialTheme.colorScheme.primary
+                ) {
+                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("记录") })
+                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("地图") })
+                    Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("设置") })
+                }
+            }
         }
     ) { pad ->
         Column(
@@ -596,15 +611,6 @@ private fun RailScreen(
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            TabRow(
-                selectedTabIndex = tab,
-                containerColor = Color.White,
-                contentColor = MaterialTheme.colorScheme.primary
-            ) {
-                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("记录") })
-                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("地图") })
-                Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("设置") })
-            }
             when (tab) {
                 0 -> RailListSub(
                     records = records,
@@ -934,8 +940,8 @@ private fun RailMapSub(
             selectedTrain = null
         }
     }
-    Column(Modifier.fillMaxSize()) {
-        Box(Modifier.weight(1f)) {
+    Column(Modifier.fillMaxSize().clipToBounds()) {
+        Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
             AndroidView(
                 factory = { ctx -> RailMapView(ctx).also { mapView = it } },
                 modifier = Modifier.fillMaxSize()
@@ -1098,7 +1104,7 @@ private fun SettingsSub(
                     Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("LBJ固件伴侣 0.0.1", fontWeight = FontWeight.SemiBold)
+                    Text("LBJ固件伴侣 0.0.2", fontWeight = FontWeight.SemiBold)
                     Text(
                         "K1 / K5 V3 走 USB Type-C；K10 Pro 可走蓝牙或 USB。",
                         fontSize = 12.sp,
