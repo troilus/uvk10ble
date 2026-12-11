@@ -36,11 +36,17 @@
   会得到 U+FFFD，表现为「线路」栏空白。模拟器的 `mkframe.py` 也必须把 4-bit
   用 BCD 字母表 `0123456789*U -)(` 编码，不能用 `%X`（`A`–`F` 不是合法 BCD 字符）。
 
-## USB Type-C（K1 / K5 V3 / K10 Pro）
+## USB Type-C / K 头（K1 / K5 V3 / K10 Pro）
 
 - 电台枚举为 CDC-ACM（虚拟串口），**115200 8N1**，VID `0x36B7` / PID `0xFFFF`；
   K1 与 K10 相同。Android 没有串口 API，`UsbRailLink.kt` 直接驱动 bulk 端点：
   claim COMM+CDC_DATA 接口、SET_LINE_CODING、DTR/RTS（0x0003）。
+- **K 头写频线**：CH340 / CP210x / FTDI / PL2303，**38400 8N1**（`App/driver/uart.c`
+  的 USART1 PA9/PA10）。App 用 `usb-serial-for-android:3.7.0`（JitPack）打开，
+  按 VID 自动选路；`UsbRailLink.Kind` 区分 CDC 与 SERIAL，传输层在
+  `Pipe`/`CdcPipe`/`SerialPipe`，协议层一行不改。
+- 两条链路共用：`0x0514` 握手、200 ms `0x0740` 轮询、`UvVcpProtocol` 解析。
+  **固件的会话时间戳按端口存**，换端口（USB-C ↔ K 头）必须重新握手。
 - 帧（`UvVcpProtocol.kt`，照 K1 `App/app/uart.c` 和 tnc `js/vcp.js`）：
   `AB CD | size u16 LE | XOR(cmd u16 | bodyLen u16 | body | crc16) | DC BA`
   - `size = 4 + body`，不足偶数补 1 字节；
@@ -53,8 +59,10 @@
   （`[Len][Drops][Mode][Rssi][records]`），所以直接复用
   `BleProtocol.parseRailBody()`。App 每 200 ms 轮询一次。
 - K10 自定义固件同时接受 K5/XOR 方言；K10 原厂 plain 方言（CRC-8408）不做兼容。
-- 设置页有独立的“蓝牙 / USB Type-C”连接卡片；同一时刻只允许一种传输。
-  插线只刷新设备列表，点“连接 USB”才建立会话；拔线自动断开。
+- 设置页有“蓝牙 / USB / K 头写频线”连接入口；同一时刻只允许一种传输。
+  插线只刷新设备列表，点“连接”才建立会话；拔线自动断开。
+  设备列表会标注 `USB-C 直连 · 115200` 或 `K 头写频线 · 38400`。
+- K 头双针线会顶开 2.5 mm 座内的喇叭切换开关；只用 3.5 mm 单针适配器可保留外放。
 - 只推私有库 `troilus/uvk10ble`。
 
 ## Android UI（2026-12 更新）

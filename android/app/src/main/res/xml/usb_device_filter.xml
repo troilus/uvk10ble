@@ -2,4 +2,21 @@
 <resources>
     <!-- Quansheng UV-K1 / UV-K5 V3 / UV-K10 Pro CDC-ACM: 0x36B7:0xFFFF -->
     <usb-device vendor-id="14007" product-id="65535" />
+
+    <!-- K-head programming cable USB-UART chips (38400 8N1) -->
+    <!-- CH340 / CH341: 0x1A86 -->
+    <usb-device vendor-id="6790" product-id="29987" />
+    <usb-device vendor-id="6790" product-id="21795" />
+    <!-- CP2102 / CP2105 / CP2108: 0x10C4 -->
+    <usb-device vendor-id="4292" product-id="60000" />
+    <usb-device vendor-id="4292" product-id="60016" />
+    <usb-device vendor-id="4292" product-id="60017" />
+    <!-- FTDI FT232R / FT2232H / FT4232H / FT232H / FT231X: 0x0403 -->
+    <usb-device vendor-id="1027" product-id="24577" />
+    <usb-device vendor-id="1027" product-id="24592" />
+    <usb-device vendor-id="1027" product-id="24593" />
+    <usb-device vendor-id="1027" product-id="24596" />
+    <usb-device vendor-id="1027" product-id="24597" />
+    <!-- Prolific PL2303: 0x067B -->
+    <usb-device vendor-id="1659" product-id="8963" />
 </resources>

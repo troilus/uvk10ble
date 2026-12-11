@@ -541,17 +541,26 @@ private fun RailScreen(
     if (showUsbDialog) {
         AlertDialog(
             onDismissRequest = onDismissUsb,
-            title = { Text("选择 USB 电台") },
+            title = { Text("选择 USB 设备") },
             text = {
                 if (usbDevices.isEmpty()) {
                     Text(
-                        "未检测到 USB 电台。\n请用 Type-C 数据线连接，并在手机上打开 OTG。"
+                        "未检测到 USB 设备。\n" +
+                        "· Type-C 直连：用数据线连接电台，并打开手机 OTG；\n" +
+                        "· K 头写频线：CH340 / CP210x / FTDI / PL2303，38400 8N1。"
                     )
                 } else {
                     LazyColumn(Modifier.heightIn(max = 320.dp)) {
                         items(usbDevices) { dev ->
                             TextButton(onClick = { onConnectUsb(dev) }) {
-                                Text(usbDeviceName(dev), Modifier.fillMaxWidth())
+                                Column(Modifier.fillMaxWidth()) {
+                                    Text(usbDeviceName(dev))
+                                    Text(
+                                        usbDeviceTag(dev),
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.outline
+                                    )
+                                }
                             }
                         }
                     }
@@ -1060,7 +1069,8 @@ private fun SettingsSub(
         }
         item {
             ConnectionCard(
-                "USB Type-C", "CDC 115200 · K1 / K5 V3 / K10 Pro",
+                "USB / K 头写频线",
+                "Type-C 直连 115200 · K 头线 38400（CH340 / CP210x / FTDI / PL2303）",
                 linkState, Transport.USB, onOpenUsb, onDisconnect
             )
         }
@@ -1104,9 +1114,15 @@ private fun SettingsSub(
                     Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("LBJ固件伴侣 0.0.2", fontWeight = FontWeight.SemiBold)
+                    Text("LBJ固件伴侣 0.0.3", fontWeight = FontWeight.SemiBold)
                     Text(
-                        "K1 / K5 V3 走 USB Type-C；K10 Pro 可走蓝牙或 USB。",
+                        "K1 / K5 V3 可走 USB Type-C 直连或 K 头写频线；K10 Pro 可走蓝牙或 USB。",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                    Text(
+                        "K 头线需 CH340 / CP210x / FTDI / PL2303，38400 8N1；" +
+                        "Type-C 直连为 115200。",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.outline
                     )
@@ -1219,6 +1235,16 @@ private fun usbDeviceName(device: UsbDevice): String = try {
 } catch (_: Exception) {
     String.format(Locale.US, "USB %04X:%04X", device.vendorId, device.productId)
 }
+
+/** Mirrors UsbRailLink.tag() without needing the link instance in the UI. */
+private fun usbDeviceTag(device: UsbDevice): String = when {
+    device.vendorId == 0x36B7 -> "USB-C 直连 · 115200"
+    device.vendorId in SERIAL_CHIP_VENDORS -> "K 头写频线 · 38400"
+    else -> "USB 串口"
+}
+
+private val SERIAL_CHIP_VENDORS =
+    setOf(0x1A86, 0x10C4, 0x0403, 0x067B)
 
 private val BlueWhiteScheme = lightColorScheme(
     primary = Color(0xFF1565C0),

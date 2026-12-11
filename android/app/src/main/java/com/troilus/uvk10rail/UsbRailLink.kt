@@ -8,6 +8,8 @@ import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.util.Log
+import com.hoho.android.usbserial.driver.UsbSerialPort
+import com.hoho.android.usbserial.driver.UsbSerialProber
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -29,31 +31,38 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
 /**
- * USB Type-C transport for the K1 / K5 V3 and the K10 Pro.
+ * USB transport for the K1 / K5 V3 and the K10 Pro.
  *
- * The radio enumerates as a CDC-ACM (virtual COM) device, VID 0x36B7 /
- * PID 0xFFFF.  Android has no serial API, so the bulk endpoints are driven
- * directly: set the line coding, assert DTR/RTS, then exchange UvVcpProtocol
- * frames.  The resident firmware answers 0x0514 with its version and 0x0740
- * with the same raw LBJ/TDCS record block the BLE path uses, so the decoded
- * bodies go straight into RailRepository via BleProtocol.parseRailBody().
+ * Two physical links are supported, both carrying the same UV-K1 VCP dialect:
  *
- * The K10 Pro accepts the same K5/XOR dialect on its VCP port; the stock K10
- * plain dialect is not used by this app.
+ *  - **Type-C direct** — the radio enumerates as CDC-ACM, VID 0x36B7 /
+ *    PID 0xFFFF.  Android has no serial API, so the bulk endpoints are driven
+ *    directly: claim COMM+CDC_DATA, SET_LINE_CODING, DTR/RTS.  115200 8N1.
+ *  - **K-head programming cable** — a CH340 / CP210x / FTDI / PL2303 USB-UART
+ *    (optionally behind an OTG adapter).  The radio's K-head port runs
+ *    38400 8N1.  These chips are opened through usb-serial-for-android.
+ *
+ * Both links share the same session: 0x0514 handshake, 200 ms 0x0740 poll, and
+ * the UvVcpProtocol stream parser.  Replies contain the same raw LBJ/TDCS
+ * record block the BLE path uses, so the bodies go straight into
+ * RailRepository via BleProtocol.parseRailBody().
+ *
+ * The session timestamp in the firmware is stored per UART port, so every
+ * connection starts a fresh 0x0514 — never reuse a handshake across ports.
  */
 class UsbRailLink(private val context: Context) {
+
+    /** How a device is driven; also used to pick the baud rate. */
+    enum class Kind { CDC, SERIAL }
 
     private val tag = "UsbRailLink"
     private val manager =
         context.getSystemService(Context.USB_SERVICE) as UsbManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val prober = UsbSerialProber.getDefaultProber()
 
     private var job: Job? = null
-    private var connection: UsbDeviceConnection? = null
-    private var epIn: UsbEndpoint? = null
-    private var epOut: UsbEndpoint? = null
-    private var commIface: UsbInterface? = null
-    private var dataIface: UsbInterface? = null
+    private var pipe: Pipe? = null
 
     private val parser = UvVcpProtocol.StreamParser()
     private val writeLock = Any()
@@ -79,26 +88,55 @@ class UsbRailLink(private val context: Context) {
 
     /* ----------------------------- devices ------------------------------ */
 
-    /** Attached CDC-ACM devices, the radio's VID first. */
+    /** Attached CDC and USB-serial devices, the radio's VID first. */
     fun devices(): List<UsbDevice> {
         val list = manager.deviceList.values.toMutableList()
         list.sortByDescending { rank(it) }
         return list
     }
 
-    fun looksLikeSerial(device: UsbDevice): Boolean = rank(device) > 0
+    fun looksLikeSerial(device: UsbDevice): Boolean = kind(device) != null
 
     fun name(device: UsbDevice): String = deviceName(device)
 
-    private fun rank(device: UsbDevice): Int {
-        if (device.vendorId == 0x36B7) return 3
+    /** Short "port · baud" hint shown next to the device name. */
+    fun tag(device: UsbDevice): String = when (kind(device)) {
+        Kind.SERIAL -> "K 头写频线 · 38400"
+        Kind.CDC -> if (device.vendorId == RADIO_VID) {
+            "USB-C 直连 · 115200"
+        } else {
+            "USB-C 串口 · 38400"
+        }
+        null -> "未知设备"
+    }
+
+    fun kind(device: UsbDevice): Kind? {
+        if (device.vendorId == RADIO_VID) return Kind.CDC
+        if (hasCdcDataInterface(device)) return Kind.CDC
+        return if (probe(device) != null) Kind.SERIAL else null
+    }
+
+    private fun rank(device: UsbDevice): Int = when (kind(device)) {
+        Kind.CDC -> if (device.vendorId == RADIO_VID) 3 else 2
+        Kind.SERIAL -> 2
+        null -> 0
+    }
+
+    private fun hasCdcDataInterface(device: UsbDevice): Boolean {
         for (i in 0 until device.interfaceCount) {
             when (device.getInterface(i).interfaceClass) {
-                UsbConstants.USB_CLASS_CDC_DATA -> return 2
-                UsbConstants.USB_CLASS_COMM -> return 1
+                UsbConstants.USB_CLASS_CDC_DATA,
+                UsbConstants.USB_CLASS_COMM -> return true
             }
         }
-        return 0
+        return false
+    }
+
+    private fun probe(device: UsbDevice) = try {
+        prober.probeDevice(device)
+    } catch (e: Exception) {
+        Log.w(tag, "probe: ${e.message}")
+        null
     }
 
     private fun deviceName(device: UsbDevice): String = try {
@@ -131,7 +169,7 @@ class UsbRailLink(private val context: Context) {
                 Log.w(tag, "session: ${e.message}")
                 _state.value = UsbState.Error(e.message ?: "USB 连接失败")
             } finally {
-                closeConnection()
+                closePipe()
                 if (_state.value !is UsbState.Error) {
                     _state.value = UsbState.Disconnected
                 }
@@ -142,7 +180,7 @@ class UsbRailLink(private val context: Context) {
     fun disconnect() {
         job?.cancel()
         job = null
-        closeConnection()
+        closePipe()
         _state.value = UsbState.Disconnected
     }
 
@@ -153,41 +191,22 @@ class UsbRailLink(private val context: Context) {
 
     private suspend fun runSession(device: UsbDevice) {
         coroutineScope {
-            val ends = findEndpoints(device)
-                ?: throw IllegalStateException("未找到 CDC 端点")
-            val conn = manager.openDevice(device)
-                ?: throw IllegalStateException("打开 USB 设备失败")
-            var claimed = true
-            if (ends.comm != null) {
-                claimed = conn.claimInterface(ends.comm, true) && claimed
-            }
-            if (ends.data != null) {
-                claimed = conn.claimInterface(ends.data, true) && claimed
-            }
-            if (!claimed) {
-                try { conn.close() } catch (_: Exception) { }
-                throw IllegalStateException("占用 USB 接口失败")
-            }
-            connection = conn
-            epIn = ends.inEp
-            epOut = ends.outEp
-            commIface = ends.comm
-            dataIface = ends.data
-            setLineCoding(conn, ends.comm?.id ?: 0, 115200)
+            val sessionPipe = openPipe(device)
+            pipe = sessionPipe
 
             val connected = CompletableDeferred<Unit>()
-            val reader = launch { readLoop(conn, ends.inEp, connected) }
+            val reader = launch { readLoop(sessionPipe, connected) }
             val poller = launch {
-                write(UvVcpProtocol.makeDevInfo())
+                write(sessionPipe, UvVcpProtocol.makeDevInfo())
                 while (isActive) {
-                    write(UvVcpProtocol.makeMonitorPoll())
+                    write(sessionPipe, UvVcpProtocol.makeMonitorPoll())
                     delay(200)
                 }
             }
             val handshake = withTimeoutOrNull(4000) { connected.await() }
             if (handshake == null) {
                 _state.value =
-                    UsbState.Error("未收到电台回复（请确认固件支持 0x0740）")
+                    UsbState.Error("未收到电台回复（请确认固件支持 0x0740，且波特率匹配）")
                 poller.cancel()
                 reader.cancel()
                 return@coroutineScope
@@ -197,12 +216,77 @@ class UsbRailLink(private val context: Context) {
         }
     }
 
+    /* --------------------------- USB pipes ------------------------------ */
+
+    /** A byte pipe over a USB device: CDC bulk endpoints or a serial chip. */
+    private interface Pipe {
+        fun read(buffer: ByteArray): Int
+        fun write(bytes: ByteArray)
+        fun close()
+    }
+
     private data class Endpoints(
         val data: UsbInterface?,
         val comm: UsbInterface?,
         val inEp: UsbEndpoint,
         val outEp: UsbEndpoint
     )
+
+    private fun openPipe(device: UsbDevice): Pipe =
+        if (kind(device) == Kind.SERIAL) openSerialPipe(device) else openCdcPipe(device)
+
+    private fun openCdcPipe(device: UsbDevice): Pipe {
+        val ends = findEndpoints(device)
+            ?: throw IllegalStateException("未找到 CDC 端点")
+        val conn = manager.openDevice(device)
+            ?: throw IllegalStateException("打开 USB 设备失败")
+        var claimed = true
+        if (ends.comm != null) {
+            claimed = conn.claimInterface(ends.comm, true) && claimed
+        }
+        if (ends.data != null) {
+            claimed = conn.claimInterface(ends.data, true) && claimed
+        }
+        if (!claimed) {
+            try { conn.close() } catch (_: Exception) { }
+            throw IllegalStateException("占用 USB 接口失败")
+        }
+        // The radio's own CDC port is 115200; any other CDC cable is a K-head
+        // link and must be 38400.
+        val baud = if (device.vendorId == RADIO_VID) 115200 else 38400
+        setLineCoding(conn, ends.comm?.id ?: 0, baud)
+        return CdcPipe(conn, ends)
+    }
+
+    private fun openSerialPipe(device: UsbDevice): Pipe {
+        val driver = probe(device)
+            ?: throw IllegalStateException("未识别的 USB 串口芯片")
+        val conn = manager.openDevice(device)
+            ?: throw IllegalStateException("打开 USB 设备失败")
+        val port = driver.ports.firstOrNull()
+        if (port == null) {
+            try { conn.close() } catch (_: Exception) { }
+            throw IllegalStateException("串口设备没有可用端口")
+        }
+        try {
+            port.open(conn)
+            port.setParameters(
+                38400,
+                UsbSerialPort.DATABITS_8,
+                UsbSerialPort.STOPBITS_1,
+                UsbSerialPort.PARITY_NONE
+            )
+            try { port.setDTR(true) } catch (_: Exception) { }
+            try { port.setRTS(true) } catch (_: Exception) { }
+        } catch (e: Exception) {
+            try { if (port.isOpen) port.close() } catch (_: Exception) { }
+            try { conn.close() } catch (_: Exception) { }
+            throw IllegalStateException(
+                "打开串口失败：${e.message ?: "被其他 App 占用"}"
+            )
+        }
+        return SerialPipe(conn, port)
+    }
 
     private fun findEndpoints(device: UsbDevice): Endpoints? {
         var data: UsbInterface? = null
@@ -240,19 +324,21 @@ class UsbRailLink(private val context: Context) {
         }
     }
 
+    /* ---------------------------- I/O loop ------------------------------ */
+
     private suspend fun readLoop(
-        conn: UsbDeviceConnection,
-        ep: UsbEndpoint,
+        sessionPipe: Pipe,
         connected: CompletableDeferred<Unit>
     ) {
         val buffer = ByteArray(8192)
         while (currentCoroutineContext().isActive) {
             val n = try {
-                conn.bulkTransfer(ep, buffer, buffer.size, 200)
+                sessionPipe.read(buffer)
             } catch (e: Exception) {
                 if (!currentCoroutineContext().isActive) break
-                Log.w(tag, "bulk read: ${e.message}")
-                -1
+                Log.w(tag, "read: ${e.message}")
+                delay(50)
+                continue
             }
             if (n > 0) {
                 for (frame in parser.append(buffer.copyOf(n))) {
@@ -285,34 +371,66 @@ class UsbRailLink(private val context: Context) {
         }
     }
 
-    private fun write(bytes: ByteArray) {
-        val conn = connection ?: throw IllegalStateException("USB 未连接")
-        val ep = epOut ?: throw IllegalStateException("USB 未连接")
-        synchronized(writeLock) {
+    private fun write(sessionPipe: Pipe, bytes: ByteArray) {
+        synchronized(writeLock) { sessionPipe.write(bytes) }
+    }
+
+    private fun closePipe() {
+        val p = pipe ?: return
+        pipe = null
+        try { p.close() } catch (_: Exception) { }
+    }
+
+    private class CdcPipe(
+        private val conn: UsbDeviceConnection,
+        private val ends: Endpoints
+    ) : Pipe {
+        override fun read(buffer: ByteArray): Int =
+            conn.bulkTransfer(ends.inEp, buffer, buffer.size, 200)
+
+        override fun write(bytes: ByteArray) {
             var offset = 0
             while (offset < bytes.size) {
                 val n = conn.bulkTransfer(
-                    ep, bytes, offset, bytes.size - offset, 2000
+                    ends.outEp, bytes, offset, bytes.size - offset, 2000
                 )
                 if (n <= 0) throw IllegalStateException("USB 写入失败")
                 offset += n
             }
-            val packet = ep.maxPacketSize
+            // A zero-length packet terminates transfers that are an exact
+            // multiple of the endpoint size.
+            val packet = ends.outEp.maxPacketSize
             if (packet > 0 && bytes.isNotEmpty() && bytes.size % packet == 0) {
-                try { conn.bulkTransfer(ep, ByteArray(0), 0, 0, 100) } catch (_: Exception) { }
+                try {
+                    conn.bulkTransfer(ends.outEp, ByteArray(0), 0, 0, 100)
+                } catch (_: Exception) { }
             }
+        }
+
+        override fun close() {
+            try { ends.comm?.let { conn.releaseInterface(it) } } catch (_: Exception) { }
+            try { ends.data?.let { conn.releaseInterface(it) } } catch (_: Exception) { }
+            try { conn.close() } catch (_: Exception) { }
         }
     }
 
-    private fun closeConnection() {
-        val conn = connection ?: return
-        connection = null
-        epIn = null
-        epOut = null
-        try { commIface?.let { conn.releaseInterface(it) } } catch (_: Exception) { }
-        try { dataIface?.let { conn.releaseInterface(it) } } catch (_: Exception) { }
-        try { conn.close() } catch (_: Exception) { }
-        commIface = null
-        dataIface = null
+    private class SerialPipe(
+        private val conn: UsbDeviceConnection,
+        private val port: UsbSerialPort
+    ) : Pipe {
+        override fun read(buffer: ByteArray): Int = port.read(buffer, 200)
+
+        override fun write(bytes: ByteArray) {
+            port.write(bytes, 2000)
+        }
+
+        override fun close() {
+            try { if (port.isOpen) port.close() } catch (_: Exception) { }
+            try { conn.close() } catch (_: Exception) { }
+        }
+    }
+
+    private companion object {
+        const val RADIO_VID = 0x36B7
     }
 }

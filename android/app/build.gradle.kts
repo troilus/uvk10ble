@@ -12,8 +12,8 @@ android {
         applicationId = "com.troilus.uvk10rail"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.0.2"
+        versionCode = 3
+        versionName = "0.0.3"
     }
 
     buildTypes {
@@ -50,5 +50,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // USB-UART for the K-head programming cable (38400 8N1)
+    implementation("com.github.mik3y:usb-serial-for-android:3.7.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
