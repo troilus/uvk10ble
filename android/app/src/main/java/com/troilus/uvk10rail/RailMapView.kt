@@ -208,11 +208,11 @@ class RailMapView @JvmOverloads constructor(
 
     private fun tileZoom(): Int = floor(zoom).toInt().coerceIn(3, 17)
     private fun tileScale(): Float =
-        2.0.pow((zoom - tileZoom()).toDouble()).toFloat()
+        2.0.pow((zoom - tileZoom().toFloat()).toDouble()).toFloat()
 
     /** Screen zoom that shows `meters` across the view height. */
     private fun zoomForMeters(meters: Double, lat: Double, viewHeightPx: Int): Float {
-        val mpp = meters / viewHeightPx.coerceAtLeast(1)
+        val mpp = meters / viewHeightPx.coerceAtLeast(1).toDouble()
         val z = log2(156543.03392 * cos(lat * PI / 180.0) / mpp)
         return z.toFloat().coerceIn(3f, 17f)
     }
@@ -225,12 +225,13 @@ class RailMapView @JvmOverloads constructor(
                 userMoved = true
                 val z = tileZoom()
                 val scale = tileScale()
+                val tilePx = (tile * scale).toDouble()
                 val c = tileXY(centerLat, centerLon, z)
                 // distance is previous-current: moving the finger right (negative
                 // distanceX) must move the content right, i.e. decrease the
                 // center tile coordinate.  Hence the plus.
-                val ncx = c.first + distanceX.toDouble() / (tile * scale)
-                val ncy = c.second + distanceY.toDouble() / (tile * scale)
+                val ncx = c.first + distanceX.toDouble() / tilePx
+                val ncy = c.second + distanceY.toDouble() / tilePx
                 val n = 2.0.pow(z.toDouble())
                 centerLon = ncx / n * 360 - 180
                 centerLat = atan(sinh(PI * (1 - 2 * ncy / n))) * 180 / PI
@@ -293,7 +294,7 @@ class RailMapView @JvmOverloads constructor(
     private fun drawTiles(canvas: Canvas) {
         val z = tileZoom()
         val scale = tileScale()
-        val tilePx = tile * scale
+        val tilePx = (tile * scale).toDouble()
         val c = tileXY(centerLat, centerLon, z)
         val w = width
         val h = height
@@ -310,10 +311,12 @@ class RailMapView @JvmOverloads constructor(
             }
             val left = ((tx - c.first) * tilePx + w / 2).toFloat()
             val top = ((ty - c.second) * tilePx + h / 2).toFloat()
+            val right = (left + tilePx).toFloat()
+            val bottom = (top + tilePx).toFloat()
             if (bmp != null) {
-                canvas.drawBitmap(bmp, null, RectF(left, top, left + tilePx, top + tilePx), tilePaint)
+                canvas.drawBitmap(bmp, null, RectF(left, top, right, bottom), tilePaint)
             } else {
-                canvas.drawRect(left, top, left + tilePx, top + tilePx, labelBg)
+                canvas.drawRect(left, top, right, bottom, labelBg)
             }
         }
     }
@@ -331,8 +334,8 @@ class RailMapView @JvmOverloads constructor(
             val z = tileZoom()
             val scale = tileScale()
             val mpp = 156543.03392 * cos(la * PI / 180.0) /
-                    (2.0.pow(z.toDouble()) * scale)
-            val r = (userAccuracy / mpp).toFloat().coerceIn(6f, 3000f)
+                    (2.0.pow(z.toDouble()) * scale.toDouble())
+            val r = (userAccuracy.toDouble() / mpp).toFloat().coerceIn(6f, 3000f)
             canvas.drawCircle(x, y, r, accuracyPaint)
         }
         canvas.drawCircle(x, y, 9f, userHalo)
@@ -343,10 +346,11 @@ class RailMapView @JvmOverloads constructor(
     private fun project(lat: Double, lon: Double): Pair<Float, Float> {
         val z = tileZoom()
         val scale = tileScale()
+        val tilePx = (tile * scale).toDouble()
         val c = tileXY(lat, lon, z)
         val cc = tileXY(centerLat, centerLon, z)
-        return (((c.first - cc.first) * tile * scale + width / 2).toFloat() to
-                ((c.second - cc.second) * tile * scale + height / 2).toFloat())
+        return (((c.first - cc.first) * tilePx + width / 2).toFloat() to
+                ((c.second - cc.second) * tilePx + height / 2).toFloat())
     }
 
     private fun drawTracks(canvas: Canvas) {

@@ -1098,7 +1098,7 @@ private fun SettingsSub(
                     Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("LBJ固件伴侣 1.1", fontWeight = FontWeight.SemiBold)
+                    Text("LBJ固件伴侣 0.0.1", fontWeight = FontWeight.SemiBold)
                     Text(
                         "K1 / K5 V3 走 USB Type-C；K10 Pro 可走蓝牙或 USB。",
                         fontSize = 12.sp,
@@ -1142,9 +1142,12 @@ private fun ConnectionCard(
     val otherBusy = otherActive ||
             (linkState is LinkState.Connecting && linkState.transport != transport)
     val status = when {
-        active && connected != null -> buildString {
-            append(connected.name)
-            if (connected.version.isNotEmpty()) append(" · ").append(connected.version)
+        active && connected != null -> {
+            val c = connected
+            buildString {
+                append(c.name)
+                if (c.version.isNotEmpty()) append(" · ").append(c.version)
+            }
         }
         connecting -> "连接中…"
         else -> "未连接"
