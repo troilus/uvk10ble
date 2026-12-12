@@ -107,7 +107,8 @@ class RailMapView @JvmOverloads constructor(
                 val (la, lo) = wgs2gcj(newest.lat, newest.lon)
                 centerLat = la
                 centerLon = lo
-                zoom = zoomForMeters(5000.0, la, height.coerceAtLeast(600))
+                zoom = (zoomForMeters(5000.0, la, height.coerceAtLeast(600)) + ZOOM_BOOST)
+                    .coerceAtMost(MAX_ZOOM)
                 MapCameraState.hasCenter = true
                 persistCamera()
             }
@@ -170,7 +171,8 @@ class RailMapView @JvmOverloads constructor(
         val (la, lo) = wgs2gcj(lat, lon)
         centerLat = la
         centerLon = lo
-        zoom = zoomForMeters(5000.0, la, height.coerceAtLeast(600))
+        zoom = (zoomForMeters(5000.0, la, height.coerceAtLeast(600)) + ZOOM_BOOST)
+            .coerceAtMost(MAX_ZOOM)
         persistCamera()
         invalidate()
     }
@@ -181,7 +183,8 @@ class RailMapView @JvmOverloads constructor(
         val (la, lo) = wgs2gcj(lat, lon)
         centerLat = la
         centerLon = lo
-        zoom = zoomForMeters(5000.0, la, height.coerceAtLeast(600))
+        zoom = (zoomForMeters(5000.0, la, height.coerceAtLeast(600)) + ZOOM_BOOST)
+            .coerceAtMost(MAX_ZOOM)
         centeredOnUser = true
         MapCameraState.hasCenter = true
     }
@@ -434,5 +437,8 @@ class RailMapView @JvmOverloads constructor(
         /** Display zoom may go past the tile level; the last real level is
          *  scaled up (overzoom) so pinch keeps working at street level. */
         const val MAX_ZOOM = 20f
+        /** Default centering is this many levels closer than the old 5 km
+         *  frame, per the operator's field request. */
+        const val ZOOM_BOOST = 2f
     }
 }

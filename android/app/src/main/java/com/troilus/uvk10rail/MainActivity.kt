@@ -107,6 +107,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 private enum class Transport { BLE, USB }
 
@@ -133,6 +137,19 @@ private fun formatBytes(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
     else -> String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
+}
+
+/** Great-circle distance in km between two WGS-84 points. */
+private fun distanceKmBetween(
+    lat1: Double, lon1: Double, lat2: Double, lon2: Double
+): Double {
+    val r = 6371.0088
+    val dLat = Math.toRadians(lat2 - lat1)
+    val dLon = Math.toRadians(lon2 - lon1)
+    val a = sin(dLat / 2) * sin(dLat / 2) +
+        cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+        sin(dLon / 2) * sin(dLon / 2)
+    return r * 2 * atan2(sqrt(a), sqrt(1 - a))
 }
 
 class MainActivity : ComponentActivity() {
@@ -655,16 +672,32 @@ private fun RailScreen(
             when (tab) {
                 0 -> RailListSub(
                     records = records,
+                    version = version,
                     showRawOnly = showRawOnly,
                     lastAdded = lastAdded,
+                    userFix = userFix,
                     debug = debug,
                     onClearLog = { RailDebug.clear() },
                     onJumpToMap = { rec ->
                         val lat = rec.latitude
                         val lon = rec.longitude
                         if (lat != null && lon != null) {
+                            /* The marker for a train carries its newest fix, so
+                             * center there, not on an older card of the same
+                             * train.  Highlight the train as well. */
+                            val newest = records
+                                .filter {
+                                    it.displayTrain == rec.displayTrain &&
+                                        it.latitude != null && it.longitude != null
+                                }
+                                .maxByOrNull { it.timeMs }
+                            MapCameraState.selectedTrain = rec.displayTrain
                             centerSeq += 1
-                            mapCenter = MapCenter(lat, lon, centerSeq)
+                            mapCenter = MapCenter(
+                                newest?.latitude ?: lat,
+                                newest?.longitude ?: lon,
+                                centerSeq
+                            )
                             tab = 1
                         }
                     },
@@ -711,15 +744,20 @@ private fun LinkDot(state: LinkState) {
 @Composable
 private fun RailListSub(
     records: List<RailRecord>,
+    version: Int,
     showRawOnly: Boolean,
     lastAdded: Int,
+    userFix: LocationTracker.Fix?,
     debug: RailDebug.Snapshot,
     onClearLog: () -> Unit,
     onJumpToMap: (RailRecord) -> Unit,
     onDeleteRequest: (RailRecord) -> Unit
 ) {
     var logOpen by rememberSaveable { mutableStateOf(true) }
-    val visible = remember(records, showRawOnly) {
+    /* version is a key too: a merge replaces the record instance, but keying
+     * on it makes the list recompute even if some future path mutates in
+     * place again. */
+    val visible = remember(records, version, showRawOnly) {
         if (showRawOnly) records else records.filter { it.quality != 2 }
     }
     val listState = rememberLazyListState()
@@ -784,7 +822,7 @@ private fun RailListSub(
                 ) {
                     items(visible, key = { it.id }) { r ->
                         RailCard(
-                            r, onJumpToMap, onDeleteRequest,
+                            r, onJumpToMap, onDeleteRequest, userFix,
                             flash = flashOn && r.seq == flashing
                         )
                     }
@@ -910,10 +948,16 @@ private fun RailCard(
     rec: RailRecord,
     onJumpToMap: (RailRecord) -> Unit,
     onDeleteRequest: (RailRecord) -> Unit,
+    userFix: LocationTracker.Fix? = null,
     flash: Boolean = false
 ) {
     val isLbj = rec.kind == RailRecord.Kind.LBJ
     val located = isLbj && rec.latitude != null && rec.longitude != null
+    /* Straight-line distance to the phone fix, shown above the raw block.  The
+     * fix is WGS-84 and so is the record, so no GCJ conversion here. */
+    val distanceKm = if (located && userFix != null) {
+        distanceKmBetween(userFix.lat, userFix.lon, rec.latitude!!, rec.longitude!!)
+    } else null
     val border by animateColorAsState(
         if (flash) Color(0xFFFB8C00) else Color(0xFFE3EAF3),
         label = "cardBorder"
@@ -1035,6 +1079,24 @@ private fun RailCard(
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     fields.drop(mid).forEach { FieldRow(it) }
+                }
+            }
+            if (distanceKm != null) {
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Filled.LocationOn,
+                        contentDescription = null,
+                        tint = Color(0xFF1565C0),
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        String.format(Locale.US, "距离 %.1f km", distanceKm),
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFF1565C0)
+                    )
                 }
             }
             if (rec.rawEntries.isNotEmpty()) {
@@ -1452,7 +1514,7 @@ private fun SettingsSub(
                     Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("LBJ固件伴侣 0.0.5", fontWeight = FontWeight.SemiBold)
+                    Text("LBJ固件伴侣 0.0.6", fontWeight = FontWeight.SemiBold)
                     Text(
                         "K1 / K5 V3 可走 USB Type-C 直连或 K 头写频线；K10 Pro 可走蓝牙或 USB。",
                         fontSize = 12.sp,

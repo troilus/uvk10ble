@@ -221,7 +221,19 @@ class RailRepository(private val context: Context) {
                 if (rec.quality == 2) "（仅原始码）" else ""
         }
 
-        list[idx].merge(rec)
+        /* Merge into a copy, never in place.  A RailRecord is a mutable data
+         * class: mutating the instance already in the published list and then
+         * publishing a new ArrayList with that same instance compares equal
+         * (ArrayList.equals walks the elements), so MutableStateFlow keeps the
+         * old value and Compose never sees the detail half arrive.  A copy is
+         * a different instance, and strong skipping cannot skip the card. */
+        val old = list[idx]
+        val updated = old.copy(
+            rawPages = old.rawPages.toMutableList(),
+            rawPageTimes = old.rawPageTimes.toMutableList()
+        )
+        list[idx] = updated
+        updated.merge(rec)
         val merged = list.removeAt(idx)
         list.add(0, merged)
 
