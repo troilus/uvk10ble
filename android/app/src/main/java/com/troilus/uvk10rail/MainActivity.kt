@@ -1065,10 +1065,11 @@ private fun RailMapSub(
         records.filter {
             it.kind == RailRecord.Kind.LBJ &&
                 it.latitude != null && it.longitude != null &&
-                /* A detail page without a train number (no own short half and no
-                 * session borrow) cannot be labelled: drawing it would put an
-                 * anonymous dot on the map that no card can be matched to. */
-                it.displayTrain != "--"
+                /* A detail page without its own short half has no train number
+                 * (the borrow from the session is display-only).  Plot only
+                 * records whose own short block named the train; otherwise the
+                 * map shows an anonymous or wrongly-labelled dot. */
+                it.trainKey.isNotEmpty() && it.displayTrain != "--"
         }.groupBy { it.displayTrain }.map { (no, list) ->
             RailMapView.TrainTrack(
                 no,
