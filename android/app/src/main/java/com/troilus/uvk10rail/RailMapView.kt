@@ -150,7 +150,7 @@ class RailMapView @JvmOverloads constructor(
 
     fun zoomIn() {
         userMoved = true
-        zoom = (zoom + 1f).coerceAtMost(17f)
+        zoom = (zoom + 1f).coerceAtMost(MAX_ZOOM)
         persistCamera()
         invalidate()
     }
@@ -227,11 +227,13 @@ class RailMapView @JvmOverloads constructor(
         val tx = ((x % n) + n) % n
         val ty = y.coerceIn(0, n - 1)
         val host = 1 + (((tx + ty) % 4) + 4) % 4
-        return "https://webrd0$host.is.autonavi.com/appmaptile" +
+        return "https://wprd0$host.is.autonavi.com/appmaptile" +
                "?lang=zh_cn&size=1&scale=1&style=7&x=$tx&y=$ty&z=$z"
     }
 
-    private fun tileZoom(): Int = floor(zoom).toInt().coerceIn(3, 17)
+    /** Highest tile level the server actually serves; deeper zooms scale the
+     *  last real level instead of asking for tiles that do not exist. */
+    private fun tileZoom(): Int = floor(zoom).toInt().coerceIn(3, MAX_TILE_Z)
     private fun tileScale(): Float =
         2.0.pow((zoom - tileZoom().toFloat()).toDouble()).toFloat()
 
@@ -239,7 +241,7 @@ class RailMapView @JvmOverloads constructor(
     private fun zoomForMeters(meters: Double, lat: Double, viewHeightPx: Int): Float {
         val mpp = meters / viewHeightPx.coerceAtLeast(1).toDouble()
         val z = log2(156543.03392 * cos(lat * PI / 180.0) / mpp)
-        return z.toFloat().coerceIn(3f, 17f)
+        return z.toFloat().coerceIn(3f, MAX_ZOOM)
     }
 
     private val scrollGesture = GestureDetector(context,
@@ -268,7 +270,7 @@ class RailMapView @JvmOverloads constructor(
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
                 userMoved = true
-                zoom = (zoom + log2(d.scaleFactor)).coerceIn(3f, 17f)
+                zoom = (zoom + log2(d.scaleFactor)).coerceIn(3f, MAX_ZOOM)
                 invalidate()
                 return true
             }
@@ -427,5 +429,10 @@ class RailMapView @JvmOverloads constructor(
     companion object {
         const val A = 6378245.0
         const val EE = 0.00669342162296594323
+        /** Deepest tile level wprd actually serves (z=18 = ~0.6 m/px). */
+        const val MAX_TILE_Z = 18
+        /** Display zoom may go past the tile level; the last real level is
+         *  scaled up (overzoom) so pinch keeps working at street level. */
+        const val MAX_ZOOM = 20f
     }
 }
