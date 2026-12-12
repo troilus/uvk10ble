@@ -11,6 +11,9 @@ import java.util.Locale
 data class RailRecord(
     val id: String,
     val kind: Kind,
+    /** Card number shown in the list and quoted by the receive log.  Assigned
+     *  once by RailRepository when the card is created; merging keeps it. */
+    var seq: Int = 0,
     var timeMs: Long = System.currentTimeMillis(),
     var rssi: Int = 0,
 
@@ -31,6 +34,9 @@ data class RailRecord(
     var lastShortTime: Long? = null,
     var lastDetailTime: Long? = null,
     var rawPages: MutableList<String> = mutableListOf(),
+    /** Receive time of each rawPages entry, same index.  Older files have no
+     *  such list; normalizedRawTimes() then falls back to the card time. */
+    var rawPageTimes: MutableList<Long> = mutableListOf(),
     var hits: Int = 1,
     /** 0 = report-grade, 1 = low quality, 2 = raw-only (app-side gate). */
     var quality: Int = 0,
@@ -87,29 +93,55 @@ data class RailRecord(
                 if (trainClass.isEmpty()) trainNo else trainClass, trainNumber)
         }
 
-    /** Raw BCD blocks for the card footer.  A 65-char merged page is split
-     *  into short (first 15) + detail (last 50); separate pages stay whole. */
-    val rawBlocks: List<String>
-        get() = when {
-            rawPages.size >= 2 -> rawPages
-            rawPages.size == 1 && rawPages[0].length >= 65 -> {
-                val s = rawPages[0]
-                listOf(s.substring(0, 15), s.substring(s.length - 50))
+    /** One raw page with the moment it was received. */
+    data class RawEntry(val timeMs: Long, val text: String)
+
+    /** Raw BCD blocks for the card footer, oldest first, each with its receive
+     *  time.  A 65-char merged page is split into short (first 15) + detail
+     *  (last 50); the two halves share the page's own timestamp. */
+    val rawEntries: List<RawEntry>
+        get() {
+            if (rawPages.isEmpty()) return emptyList()
+            val times = normalizedRawTimes()
+            val out = ArrayList<RawEntry>(rawPages.size + 1)
+            for (i in rawPages.indices) {
+                val t = times[i]
+                val s = rawPages[i]
+                if (s.length >= 65) {
+                    out.add(RawEntry(t, s.substring(0, 15)))
+                    out.add(RawEntry(t, s.substring(s.length - 50)))
+                } else {
+                    out.add(RawEntry(t, s))
+                }
             }
-            else -> rawPages
+            // Oldest first; stable for pages heard in the same millisecond.
+            return out.sortedBy { it.timeMs }
         }
+
+    /** rawPageTimes padded/trimmed to rawPages.size (old JSON has none). */
+    fun normalizedRawTimes(): List<Long> {
+        if (rawPageTimes.size == rawPages.size) return rawPageTimes
+        return rawPages.indices.map { rawPageTimes.getOrNull(it) ?: timeMs }
+    }
 
     /** TNC-style 车次 field: 7-digit zero padding (0000846). */
     val paddedTrainNumber: String
         get() = String.format(Locale.US, "%07d", trainNumber)
 
-    /** D + 0000846 -> D846 (leading zeroes dropped), per the TNC page header. */
+    /** D + 0000846 -> D846 (leading zeroes dropped), per the TNC page header.
+     *  A detail page with no short half of its own shows the session's train
+     *  with a trailing '*' (the card is not that train's, it only borrowed the
+     *  short rows for display - lbj_dual.c format(): `sb = own_short ? b : g.sess`). */
     val displayTrain: String
         get() = when (kind) {
             Kind.LBJ -> {
-                val key = if (trainKey.isNotEmpty()) trainKey else sessTrainKey
-                if (key.isEmpty()) trainNo
-                else RailTrainType.displayTrain(trainPrefix, key)
+                if (trainKey.isNotEmpty()) {
+                    RailTrainType.displayTrain(trainPrefix, trainKey)
+                } else if (sessTrainKey.isNotEmpty()) {
+                    RailTrainType.displayTrain(trainPrefix, sessTrainKey) + "*"
+                } else {
+                    trainNo
+                }
             }
             Kind.TDCS -> RailTrainType.displayTrain(trainClass, trainNumber.toString())
         }
@@ -145,9 +177,19 @@ data class RailRecord(
         rssi = other.rssi
         hits += other.hits
         quality = maxOf(quality, other.quality)
-        for (page in other.rawPages) if (!rawPages.contains(page)) rawPages.add(page)
+        if (rawPageTimes.size != rawPages.size) {
+            rawPageTimes = normalizedRawTimes().toMutableList()
+        }
+        for ((i, page) in other.rawPages.withIndex()) {
+            if (!rawPages.contains(page)) {
+                rawPages.add(page)
+                rawPageTimes.add(other.rawPageTimes.getOrElse(i) { other.timeMs })
+            }
+        }
         if (rawPages.size > 20) {
-            rawPages = rawPages.takeLast(20).toMutableList()
+            val drop = rawPages.size - 20
+            rawPages = rawPages.subList(drop, rawPages.size).toMutableList()
+            rawPageTimes = rawPageTimes.subList(drop, rawPageTimes.size).toMutableList()
         }
         if (sessTrainKey.isEmpty() && other.sessTrainKey.isNotEmpty()) {
             sessTrainKey = other.sessTrainKey
@@ -305,7 +347,7 @@ data class RailRecord(
             return v
         }
 
-        private fun decodePref(d: List<Char>): String {
+        internal fun decodePref(d: List<Char>): String {
             var p = ""
             for (i in 0..1) {
                 val v = (nib(d[i * 2]) shl 4) or nib(d[i * 2 + 1])
@@ -381,6 +423,7 @@ data class RailRecord(
             r.lastShortTime = if (hasShort) nowMs else null
             r.lastDetailTime = if (hasDetail) nowMs else null
             r.rawPages.add(raw.bcd)
+            r.rawPageTimes.add(nowMs)
 
             // App-side mirror of the firmware report gate: low quality when
             // more than half the cells are '?', raw-only if neither half is

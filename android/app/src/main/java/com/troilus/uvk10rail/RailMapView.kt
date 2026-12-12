@@ -6,9 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.RectF
-import android.os.AsyncTask
 import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -34,33 +32,34 @@ class RailMapView @JvmOverloads constructor(
 ) : View(context, attrs) {
 
     private val tile = 256
-    private var zoom = 6f
-    private var centerLat = 35.0   // GCJ-02
-    private var centerLon = 105.0  // GCJ-02
+    private var zoom = MapCameraState.zoom
+    private var centerLat = MapCameraState.lat   // GCJ-02
+    private var centerLon = MapCameraState.lon   // GCJ-02
     private var trains: List<TrainTrack> = emptyList()
-    private val tileCache = HashMap<String, Bitmap?>()
-    private var tileFails = 0
-    private val fallback get() = tileFails >= 3
 
     private var userLat: Double? = null   // WGS-84
     private var userLon: Double? = null   // WGS-84
     private var userAccuracy = 0f
-    private var userMoved = false
-    private var centeredOnUser = false
+    private var userMoved = MapCameraState.userMoved
+    private var centeredOnUser = MapCameraState.centeredOnUser
     private var pendingUserCenter = false
 
     /** Set from Compose when a located LBJ row is tapped. */
     var onTrainSelected: ((String) -> Unit)? = null
     /** Guards against re-centering on every recomposition. */
     var appliedCenterSeq: Int = 0
-    private var selectedTrain: String? = null
+    private var selectedTrain: String? = MapCameraState.selectedTrain
     private data class Hit(val x: Float, val y: Float, val trainNo: String)
     private var hitTargets: List<Hit> = emptyList()
 
-    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(180, 30, 100, 220); strokeWidth = 5f; style = Paint.Style.STROKE
+    init {
+        TileStore.init(context.applicationContext)
     }
-    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(220, 40, 40) }
+
+    /** History positions older than this are not drawn any more. */
+    private val historyMs = 2 * 60 * 60 * 1000L
+
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(160, 168, 178) }
     private val newestPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 120, 0) }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(20, 20, 20); textSize = 28f
@@ -92,20 +91,37 @@ class RailMapView @JvmOverloads constructor(
     data class TrainTrack(val no: String, val fixes: List<Fix>)
 
     fun setTracks(tracks: List<TrainTrack>) {
-        val firstData = trains.isEmpty() && tracks.isNotEmpty()
+        /* Two-hour window: older fixes are history the operator cannot use and
+         * they pile up across days.  No connecting line: the radio reports a
+         * position, not a track, and a polyline between two reports reads as
+         * "the train went this way", which is a guess. */
+        val now = System.currentTimeMillis()
         trains = tracks
+            .map { t -> t.copy(fixes = t.fixes.filter { now - it.timeMs <= historyMs }) }
+            .filter { it.fixes.isNotEmpty() }
         // Only auto-center on first data, and only while the user has not
         // moved the map and no phone fix has arrived yet.
-        if (firstData && userLat == null && !userMoved && !centeredOnUser) {
-            val newest = tracks.flatMap { it.fixes }.maxByOrNull { it.timeMs }
+        if (!MapCameraState.hasCenter && userLat == null && !userMoved && !centeredOnUser) {
+            val newest = trains.flatMap { it.fixes }.maxByOrNull { it.timeMs }
             if (newest != null) {
                 val (la, lo) = wgs2gcj(newest.lat, newest.lon)
                 centerLat = la
                 centerLon = lo
                 zoom = zoomForMeters(5000.0, la, height.coerceAtLeast(600))
+                MapCameraState.hasCenter = true
+                persistCamera()
             }
         }
         invalidate()
+    }
+
+    private fun persistCamera() {
+        MapCameraState.lat = centerLat
+        MapCameraState.lon = centerLon
+        MapCameraState.zoom = zoom
+        MapCameraState.userMoved = userMoved
+        MapCameraState.centeredOnUser = centeredOnUser
+        MapCameraState.selectedTrain = selectedTrain
     }
 
     /** Phone fix (WGS-84): draw the dot; center once on the first fix. */
@@ -114,7 +130,10 @@ class RailMapView @JvmOverloads constructor(
         userLon = lon
         userAccuracy = accuracy
         if (!userMoved && !centeredOnUser) {
-            if (height == 0) pendingUserCenter = true else centerOnUser()
+            if (height == 0) pendingUserCenter = true else {
+                centerOnUser()
+                persistCamera()
+            }
         }
         invalidate()
     }
@@ -124,6 +143,7 @@ class RailMapView @JvmOverloads constructor(
         if (userLat == null || userLon == null) return false
         userMoved = false
         centerOnUser()
+        persistCamera()
         invalidate()
         return true
     }
@@ -131,12 +151,14 @@ class RailMapView @JvmOverloads constructor(
     fun zoomIn() {
         userMoved = true
         zoom = (zoom + 1f).coerceAtMost(17f)
+        persistCamera()
         invalidate()
     }
 
     fun zoomOut() {
         userMoved = true
         zoom = (zoom - 1f).coerceAtLeast(3f)
+        persistCamera()
         invalidate()
     }
 
@@ -144,10 +166,12 @@ class RailMapView @JvmOverloads constructor(
     fun setCenter(lat: Double, lon: Double) {
         userMoved = true
         centeredOnUser = true
+        MapCameraState.hasCenter = true
         val (la, lo) = wgs2gcj(lat, lon)
         centerLat = la
         centerLon = lo
         zoom = zoomForMeters(5000.0, la, height.coerceAtLeast(600))
+        persistCamera()
         invalidate()
     }
 
@@ -159,6 +183,7 @@ class RailMapView @JvmOverloads constructor(
         centerLon = lo
         zoom = zoomForMeters(5000.0, la, height.coerceAtLeast(600))
         centeredOnUser = true
+        MapCameraState.hasCenter = true
     }
 
     // ---- WGS-84 -> GCJ-02 (mirrors js/map.js) ----
@@ -272,6 +297,13 @@ class RailMapView @JvmOverloads constructor(
             scrollGesture.onTouchEvent(e)
         }
         tapGesture.onTouchEvent(e)
+        /* Remember where the operator left the map: the tab branch recreates
+         * this view, and losing the camera made it jump back on every switch. */
+        if (e.actionMasked == MotionEvent.ACTION_UP ||
+            e.actionMasked == MotionEvent.ACTION_CANCEL
+        ) {
+            persistCamera()
+        }
         return true
     }
 
@@ -286,11 +318,14 @@ class RailMapView @JvmOverloads constructor(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         canvas.drawColor(Color.rgb(234, 242, 251))
-        if (fallback) drawFallback(canvas) else drawTiles(canvas)
+        drawTiles(canvas)
         drawUser(canvas)
         drawTracks(canvas)
     }
 
+    /** Tiles come from TileStore, which survives this view: switching tabs
+     *  re-creates RailMapView but not the bitmap/disk cache, so a revisited
+     *  area paints from memory instead of hitting the network again. */
     private fun drawTiles(canvas: Canvas) {
         val z = tileZoom()
         val scale = tileScale()
@@ -304,10 +339,9 @@ class RailMapView @JvmOverloads constructor(
         val y1 = floor(c.second + h / 2.0 / tilePx).toInt()
         for (ty in y0..y1) for (tx in x0..x1) {
             val key = "$z/$tx/$ty"
-            var bmp = tileCache[key]
-            if (bmp == null && !tileCache.containsKey(key)) {
-                tileCache[key] = null // mark pending
-                FetchTile(key, tileUrl(tx, ty, z), this).execute()
+            val bmp = TileStore.get(key)
+            if (bmp == null) {
+                TileStore.request(key, tileUrl(tx, ty, z)) { k, b -> tileLoaded(k, b) }
             }
             val left = ((tx - c.first) * tilePx + w / 2).toFloat()
             val top = ((ty - c.second) * tilePx + h / 2).toFloat()
@@ -319,10 +353,6 @@ class RailMapView @JvmOverloads constructor(
                 canvas.drawRect(left, top, right, bottom, labelBg)
             }
         }
-    }
-
-    private fun drawFallback(canvas: Canvas) {
-        // Plain projected dots/lines only — no tiles. Tracks drawn by drawTracks.
     }
 
     private fun drawUser(canvas: Canvas) {
@@ -361,12 +391,6 @@ class RailMapView @JvmOverloads constructor(
                 val (la, lo) = wgs2gcj(fix.lat, fix.lon)
                 project(la, lo)
             }
-            if (pts.size >= 2) {
-                val path = Path()
-                path.moveTo(pts[0].first, pts[0].second)
-                for (i in 1 until pts.size) path.lineTo(pts[i].first, pts[i].second)
-                canvas.drawPath(path, linePaint)
-            }
             val newestIdx = track.fixes.indices.maxByOrNull { track.fixes[it].timeMs } ?: 0
             for (i in pts.indices) {
                 canvas.drawCircle(pts[i].first, pts[i].second,
@@ -395,28 +419,9 @@ class RailMapView @JvmOverloads constructor(
         hitTargets = hits
     }
 
-    fun tileLoaded(key: String, bmp: Bitmap?) {
-        tileCache[key] = bmp
-        if (bmp == null) tileFails++
-        invalidate()
-    }
-
-    private class FetchTile(
-        val key: String, val url: String, val view: RailMapView
-    ) : AsyncTask<Void, Void, Bitmap?>() {
-        override fun doInBackground(vararg p: Void): Bitmap? = try {
-            val conn = java.net.URL(url).openConnection()
-            conn.connectTimeout = 5000; conn.readTimeout = 5000
-            val stream = conn.getInputStream()
-            BitmapFactoryCompat.decode(stream).also { stream.close() }
-        } catch (e: Exception) { null }
-
-        override fun onPostExecute(result: Bitmap?) = view.tileLoaded(key, result)
-    }
-
-    private object BitmapFactoryCompat {
-        fun decode(stream: java.io.InputStream): Bitmap? =
-            android.graphics.BitmapFactory.decodeStream(stream)
+    /** Called from a TileStore worker thread: repaint on the UI thread. */
+    private fun tileLoaded(key: String, bmp: Bitmap?) {
+        if (bmp != null) postInvalidate()
     }
 
     companion object {

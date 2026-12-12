@@ -17,6 +17,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -76,6 +77,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -94,11 +96,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -123,6 +127,13 @@ private data class RailField(val key: String, val value: String)
 private data class MapCenter(val lat: Double, val lon: Double, val seq: Int)
 
 private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+
+/** 0 B / 512 KB / 3.4 MB for the map cache line. */
+private fun formatBytes(bytes: Long): String = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+    else -> String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -198,6 +209,9 @@ class MainActivity : ComponentActivity() {
         settings = SettingsStore(applicationContext)
         location = LocationTracker(applicationContext)
         usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
+        /* Before any map view exists: Settings shows the cache size even when
+         * the operator has not opened the map tab yet. */
+        TileStore.init(applicationContext)
 
         registerUsbReceiver()
         refreshUsbDevices()
@@ -521,6 +535,7 @@ private fun RailScreen(
     var locationAsked by rememberSaveable { mutableStateOf(false) }
     val records by repo.records.collectAsState()
     val version by repo.version.collectAsState()
+    val lastAdded by repo.lastAdded.collectAsState()
     val debug by RailDebug.state.collectAsState()
     var mapCenter by remember { mutableStateOf<MapCenter?>(null) }
     var centerSeq by remember { mutableIntStateOf(0) }
@@ -641,6 +656,7 @@ private fun RailScreen(
                 0 -> RailListSub(
                     records = records,
                     showRawOnly = showRawOnly,
+                    lastAdded = lastAdded,
                     debug = debug,
                     onClearLog = { RailDebug.clear() },
                     onJumpToMap = { rec ->
@@ -696,6 +712,7 @@ private fun LinkDot(state: LinkState) {
 private fun RailListSub(
     records: List<RailRecord>,
     showRawOnly: Boolean,
+    lastAdded: Int,
     debug: RailDebug.Snapshot,
     onClearLog: () -> Unit,
     onJumpToMap: (RailRecord) -> Unit,
@@ -704,6 +721,36 @@ private fun RailListSub(
     var logOpen by rememberSaveable { mutableStateOf(true) }
     val visible = remember(records, showRawOnly) {
         if (showRawOnly) records else records.filter { it.quality != 2 }
+    }
+    val listState = rememberLazyListState()
+    /* Two flashes on the card that just appeared.  A page that merges into an
+     * existing card does not change lastAdded, so the list stays put.  The
+     * effect keys on lastAdded only: keying it on `records` too would cancel
+     * the animation every time a merge lands and leave the card highlighted. */
+    val latestVisible = rememberUpdatedState(visible)
+    var flashing by remember { mutableStateOf(0) }
+    var flashedSeq by remember { mutableStateOf(0) }
+    var flashOn by remember { mutableStateOf(false) }
+    LaunchedEffect(lastAdded) {
+        if (lastAdded <= 0 || lastAdded == flashedSeq) return@LaunchedEffect
+        /* The repository emits the card and the counter on two flows; wait
+         * briefly for the list to contain it instead of giving up. */
+        var idx = -1
+        for (i in 0 until 10) {
+            idx = latestVisible.value.indexOfFirst { it.seq == lastAdded }
+            if (idx >= 0) break
+            delay(60)
+        }
+        if (idx < 0) return@LaunchedEffect
+        flashedSeq = lastAdded
+        listState.animateScrollToItem(idx)
+        flashing = lastAdded
+        repeat(2) {
+            flashOn = true
+            delay(220)
+            flashOn = false
+            delay(180)
+        }
     }
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxWidth().weight(1f)) {
@@ -732,10 +779,14 @@ private fun RailListSub(
             } else {
                 LazyColumn(
                     Modifier.fillMaxSize(),
+                    state = listState,
                     contentPadding = PaddingValues(vertical = 6.dp)
                 ) {
                     items(visible, key = { it.id }) { r ->
-                        RailCard(r, onJumpToMap, onDeleteRequest)
+                        RailCard(
+                            r, onJumpToMap, onDeleteRequest,
+                            flash = flashOn && r.seq == flashing
+                        )
                     }
                 }
             }
@@ -858,10 +909,19 @@ private fun DebugPanel(
 private fun RailCard(
     rec: RailRecord,
     onJumpToMap: (RailRecord) -> Unit,
-    onDeleteRequest: (RailRecord) -> Unit
+    onDeleteRequest: (RailRecord) -> Unit,
+    flash: Boolean = false
 ) {
     val isLbj = rec.kind == RailRecord.Kind.LBJ
     val located = isLbj && rec.latitude != null && rec.longitude != null
+    val border by animateColorAsState(
+        if (flash) Color(0xFFFB8C00) else Color(0xFFE3EAF3),
+        label = "cardBorder"
+    )
+    val fill by animateColorAsState(
+        if (flash) Color(0xFFFFF3E0) else Color.White,
+        label = "cardFill"
+    )
     Card(
         modifier = Modifier
             .padding(horizontal = 10.dp, vertical = 4.dp)
@@ -871,9 +931,9 @@ private fun RailCard(
                 onLongClick = { onDeleteRequest(rec) }
             ),
         shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White),
+        colors = CardDefaults.cardColors(containerColor = fill),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-        border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+        border = BorderStroke(if (flash) 2.dp else 1.dp, border)
     ) {
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -890,6 +950,15 @@ private fun RailCard(
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold
                 )
+                if (rec.seq > 0) {
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        "#${rec.seq}",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFF90A4AE)
+                    )
+                }
                 if (rec.quality == 1) {
                     Badge("低质量")
                 } else if (rec.quality == 2) {
@@ -968,16 +1037,20 @@ private fun RailCard(
                     fields.drop(mid).forEach { FieldRow(it) }
                 }
             }
-            if (rec.rawBlocks.isNotEmpty()) {
+            if (rec.rawEntries.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
                 Text(
                     "原始",
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.outline
                 )
-                rec.rawBlocks.forEach { page ->
+                var lastTime = -1L
+                rec.rawEntries.forEach { entry ->
+                    val stamp = if (entry.timeMs == lastTime) "        "
+                        else timeFormat.format(Date(entry.timeMs))
+                    lastTime = entry.timeMs
                     Text(
-                        page,
+                        "$stamp  ${entry.text}",
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.outline,
@@ -1066,7 +1139,7 @@ private fun RailMapSub(
     userFix: LocationTracker.Fix?,
     onRequestLocation: () -> Unit
 ) {
-    var selectedTrain by remember { mutableStateOf<String?>(null) }
+    var selectedTrain by remember { mutableStateOf(MapCameraState.selectedTrain) }
     var mapView by remember { mutableStateOf<RailMapView?>(null) }
     val context = LocalContext.current
     val tracks = remember(records, version) {
@@ -1099,7 +1172,10 @@ private fun RailMapSub(
                 modifier = Modifier.fillMaxSize()
             ) { view ->
                 view.setTracks(tracks)
-                view.onTrainSelected = { selectedTrain = it }
+                view.onTrainSelected = {
+                    selectedTrain = it
+                    MapCameraState.selectedTrain = it
+                }
                 if (userFix != null) {
                     view.setUserLocation(userFix.lat, userFix.lon, userFix.accuracy)
                 }
@@ -1246,6 +1322,17 @@ private fun SettingsSub(
                         else MaterialTheme.colorScheme.outline,
                         modifier = Modifier.padding(top = 4.dp)
                     )
+                    /* 已发 vs 收到：差 1 且无坏帧 = 电台没回应答；有坏帧 =
+                     * 线上丢了字节（K 头 TXE 超时会跳字节）。 */
+                    Text(
+                        "已发轮询 ${debug.pollsSent} · 收到 ${debug.polls + debug.pushes}" +
+                            " · 坏帧 ${debug.badFrames}",
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (debug.badFrames > 0) Color(0xFFE65100)
+                        else MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(top = 2.dp)
+                    )
                     if (debug.lastNote.isNotEmpty()) {
                         Text(
                             debug.lastNote,
@@ -1268,6 +1355,60 @@ private fun SettingsSub(
                         ) { Text("复制日志") }
                         OutlinedButton(onClick = { RailDebug.clear() }) { Text("清空日志") }
                     }
+                }
+            }
+        }
+        item { SectionTitle("地图") }
+        item {
+            var cacheBytes by remember { mutableStateOf(-1L) }
+            var confirmWipe by remember { mutableStateOf(false) }
+            val ctx = LocalContext.current
+            LaunchedEffect(Unit) {
+                cacheBytes = withContext(Dispatchers.IO) { TileStore.diskSizeBytes() }
+            }
+            if (confirmWipe) {
+                AlertDialog(
+                    onDismissRequest = { confirmWipe = false },
+                    title = { Text("清理地图缓存") },
+                    text = { Text("删除已下载的地图瓦片？只会重新联网下载，不影响记录。") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirmWipe = false
+                            TileStore.clear()
+                            cacheBytes = 0L
+                        }) { Text("清理") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmWipe = false }) { Text("取消") }
+                    }
+                )
+            }
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("地图缓存", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (cacheBytes < 0) "统计中…"
+                                else "${formatBytes(cacheBytes)} / 上限 512 MB",
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+                        OutlinedButton(onClick = { confirmWipe = true }) { Text("清理") }
+                    }
+                    Text(
+                        "浏览过的瓦片会存到手机上，切回地图时不再重新下载；" +
+                            "超过上限时自动删除最旧的。",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
                 }
             }
         }
@@ -1311,7 +1452,7 @@ private fun SettingsSub(
                     Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("LBJ固件伴侣 0.0.3", fontWeight = FontWeight.SemiBold)
+                    Text("LBJ固件伴侣 0.0.5", fontWeight = FontWeight.SemiBold)
                     Text(
                         "K1 / K5 V3 可走 USB Type-C 直连或 K 头写频线；K10 Pro 可走蓝牙或 USB。",
                         fontSize = 12.sp,

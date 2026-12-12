@@ -229,6 +229,7 @@ class UsbRailLink(private val context: Context) {
                      * then looks like a poll reply once, which only mislabels
                      * one log line and never loses data. */
                     awaitingPoll = true
+                    RailDebug.onPollSent()
                     write(sessionPipe, UvVcpProtocol.makeMonitorPoll())
                     /* One outstanding poll at a time: the reply path drops a
                      * frame when the IN endpoint is still busy, and a blind
@@ -238,6 +239,10 @@ class UsbRailLink(private val context: Context) {
                         lastFrameMs == before) {
                         delay(10)
                     }
+                    /* No reply inside the window: whatever 0x0741 arrives now
+                     * came from the radio's own tick, so it must not be tagged
+                     * as the answer to a poll that timed out. */
+                    awaitingPoll = false
                     /* Same 5 Hz cadence as the web TNC; the reply arrives in a
                      * few ms, the rest of the period is idle. */
                     val spent = System.currentTimeMillis() - cycleStart
@@ -487,7 +492,15 @@ class UsbRailLink(private val context: Context) {
         private val conn: UsbDeviceConnection,
         private val port: UsbSerialPort
     ) : Pipe {
-        override fun read(buffer: ByteArray): Int = port.read(buffer, 200)
+        override fun read(buffer: ByteArray): Int = try {
+            port.read(buffer, 200)
+        } catch (e: Exception) {
+            /* usb-serial-for-android reports "nothing arrived in 200 ms" as a
+             * *TimeoutException (IOException in 3.7).  That is a normal idle
+             * gap, not a broken link; counting it as a failure killed the
+             * link after 20 quiet polls. */
+            if (e.javaClass.simpleName.contains("Timeout")) 0 else throw e
+        }
 
         override fun write(bytes: ByteArray) {
             port.write(bytes, 2000)

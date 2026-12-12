@@ -34,6 +34,16 @@ class RailRepository(private val context: Context) {
     private var sessShort: String? = null
     private var sessAt = 0L
 
+    /** Card numbers are assigned once and never reused; the receive log quotes
+     *  them ("并入 #12 46105"), so a gap after a delete is expected. */
+    private var nextSeq = 1
+    private val _lastAdded = MutableStateFlow(0)
+    /** seq of the card the list should scroll to and flash (0 = none yet). */
+    val lastAdded: StateFlow<Int> = _lastAdded
+
+    /** Window in which a detail page may borrow a train number for merging. */
+    private val MERGE_TRAIN_MS = 10 * 60 * 1000L
+
     private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var saveJob: Job? = null
 
@@ -92,19 +102,19 @@ class RailRepository(private val context: Context) {
                 sessAt = rec.timeMs
             }
 
-            val half = when {
-                rec.hasShort && rec.hasDetail -> "短+详"
-                rec.hasShort -> "短"
-                rec.hasDetail -> "详"
-                else -> "raw"
-            }
             val verdict = upsert(rec)
-            val desc = if (raw.type == 2) {
-                "t2 车次 ${rec.displayTrain} n=${raw.frame.size}"
-            } else {
-                "t1 a=${rec.address} n=${rec.bcd.length} $half ${rec.displayTrain}"
+            /* What the page itself carried, not the card it was folded into:
+             * a detail page has no train number of its own, and printing the
+             * borrowed one here is what made two cards look identical. */
+            val own = when {
+                raw.type == 2 -> "t2 ${raw.frame.size}c"
+                rec.hasShort && rec.hasDetail -> "短+详 ${rec.trainKey} ${rec.trainPrefix.trim()}"
+                rec.hasDetail -> "详 " + rec.trainPrefix.trim().ifEmpty { "无前缀" } +
+                    (if (rec.registration.isNotEmpty()) " 车号${rec.registration}" else "")
+                rec.hasShort -> "短 ${rec.trainKey} ${rec.speed}km/h ${rec.km}"
+                else -> "raw ${rec.bcd.length}c"
             }
-            RailDebug.onRecord("$desc -> $verdict")
+            RailDebug.onRecord("$own -> $verdict")
             if (verdict.isNotEmpty()) changed = true
         }
         if (changed) {
@@ -117,7 +127,8 @@ class RailRepository(private val context: Context) {
     }
 
     /** True when two pages are close enough to be the two halves of one report. */
-    private fun inWindow(a: Long, b: Long): Boolean = abs(a - b) <= 2000L
+    private fun inWindow(a: Long, b: Long, window: Long = 2000L): Boolean =
+        abs(a - b) <= window
 
     /** Priority: the short page that just arrived (the pair is sent back to
      *  back), then the 8-digit registration, then the 6-digit train number.
@@ -149,6 +160,24 @@ class RailRepository(private val context: Context) {
             if (rec.registration.isNotEmpty()) {
                 val i = list.indexOfFirst {
                     it.kind == RailRecord.Kind.LBJ && it.registration == rec.registration
+                }
+                if (i >= 0) return i
+            }
+            /* A detail block carries no train number; the radio's live page
+             * prints the session's short block under it.  Its history only
+             * trusts that borrow for LBJ_MERGE_SECS (2 s), so a detail whose
+             * short half was lost used to start a second card with the same
+             * number as the one it belonged to.  Let the borrow merge too,
+             * but never across disagreeing registrations: if the detail names
+             * a different locomotive it is a different train with the same
+             * number and must stay separate. */
+            if (rec.hasDetail && !rec.hasShort && rec.sessTrainKey.isNotEmpty()) {
+                val i = list.indexOfFirst { item ->
+                    item.kind == RailRecord.Kind.LBJ &&
+                    item.trainKey.isNotEmpty() && item.trainKey == rec.sessTrainKey &&
+                    inWindow(item.timeMs, rec.timeMs, MERGE_TRAIN_MS) &&
+                    (item.registration.isEmpty() || rec.registration.isEmpty() ||
+                        item.registration == rec.registration)
                 }
                 if (i >= 0) return i
             }
@@ -184,9 +213,12 @@ class RailRepository(private val context: Context) {
         val list = _records.value.toMutableList()
         val idx = entryIndex(rec)
         if (idx == null) {
+            rec.seq = nextSeq++
             list.add(0, rec)
             _records.value = list
-            return "新卡 ${rec.displayTrain}" + if (rec.quality == 2) "（仅原始码）" else ""
+            _lastAdded.value = rec.seq
+            return "新卡 #${rec.seq} ${rec.displayTrain}" +
+                if (rec.quality == 2) "（仅原始码）" else ""
         }
 
         list[idx].merge(rec)
@@ -210,7 +242,39 @@ class RailRepository(private val context: Context) {
             }
         }
         _records.value = list
-        return "并入 ${list[0].displayTrain}"
+        return "并入 #${merged.seq} ${merged.displayTrain}"
+    }
+
+    /** Older builds filed the same train twice: a detail page whose short half
+     *  was lost borrowed the session's train number and started a card of its
+     *  own.  Fold those together when the app starts, but only within the same
+     *  ten minutes and never across disagreeing registrations. */
+    private fun coalesceLoaded(list: MutableList<RailRecord>) {
+        var i = 0
+        while (i < list.size) {
+            val keep = list[i]
+            if (keep.kind != RailRecord.Kind.LBJ) { i++; continue }
+            val keptTrain = if (keep.trainKey.isNotEmpty()) keep.trainKey else keep.sessTrainKey
+            if (keptTrain.isEmpty()) { i++; continue }
+            var j = i + 1
+            while (j < list.size) {
+                val other = list[j]
+                val otherTrain = if (other.trainKey.isNotEmpty()) other.trainKey
+                    else other.sessTrainKey
+                val dup = other.kind == RailRecord.Kind.LBJ &&
+                    otherTrain.isNotEmpty() && otherTrain == keptTrain &&
+                    inWindow(keep.timeMs, other.timeMs, MERGE_TRAIN_MS) &&
+                    (keep.registration.isEmpty() || other.registration.isEmpty() ||
+                        keep.registration == other.registration)
+                if (dup) {
+                    list.removeAt(j)
+                    keep.merge(other)
+                } else {
+                    j++
+                }
+            }
+            i++
+        }
     }
 
     fun clear() {
@@ -248,6 +312,7 @@ class RailRepository(private val context: Context) {
             for (r in list) {
                 val o = JSONObject()
                 o.put("id", r.id); o.put("kind", r.kind.name)
+                o.put("seq", r.seq)
                 o.put("timeMs", r.timeMs); o.put("rssi", r.rssi)
                 o.put("trainNo", r.trainNo); o.put("direction", r.direction)
                 o.put("speed", r.speed); o.put("km", r.km)
@@ -263,6 +328,9 @@ class RailRepository(private val context: Context) {
                 val pages = JSONArray()
                 for (page in r.rawPages) pages.put(page)
                 o.put("rawPages", pages)
+                val pageTimes = JSONArray()
+                for (t in r.normalizedRawTimes()) pageTimes.put(t)
+                o.put("rawPageTimes", pageTimes)
                 o.put("hits", r.hits)
                 o.put("quality", r.quality)
                 o.put("address", r.address.toLong()); o.put("funcBits", r.funcBits)
@@ -312,8 +380,13 @@ class RailRepository(private val context: Context) {
                 o.optJSONArray("rawPages")?.let { ja ->
                     for (k in 0 until ja.length()) pages.add(ja.optString(k))
                 }
+                val pageTimes = mutableListOf<Long>()
+                o.optJSONArray("rawPageTimes")?.let { ja ->
+                    for (k in 0 until ja.length()) pageTimes.add(ja.optLong(k))
+                }
                 val r = RailRecord(
                     id = o.optString("id"), kind = kind,
+                    seq = o.optInt("seq", 0),
                     timeMs = o.optLong("timeMs"), rssi = o.optInt("rssi"),
                     trainNo = o.optString("trainNo", "--"),
                     direction = o.optString("direction", "--"),
@@ -331,6 +404,7 @@ class RailRepository(private val context: Context) {
                     lastShortTime = if (o.has("lastShortTime")) o.getLong("lastShortTime") else null,
                     lastDetailTime = if (o.has("lastDetailTime")) o.getLong("lastDetailTime") else null,
                     rawPages = pages,
+                    rawPageTimes = pageTimes,
                     hits = o.optInt("hits", 1),
                     quality = o.optInt("quality", 0),
                     address = o.optLong("address", 0).toUInt(),
@@ -353,6 +427,14 @@ class RailRepository(private val context: Context) {
                 )
                 list.add(r)
             }
+            /* Repair what the old merge rules filed twice, then number the
+             * cards that predate the counter (oldest gets the smallest). */
+            coalesceLoaded(list)
+            var next = (list.maxOfOrNull { it.seq } ?: 0) + 1
+            for (i in list.indices.reversed()) {
+                if (list[i].seq <= 0) list[i].seq = next++
+            }
+            nextSeq = next
             _records.value = list.take(300).toMutableList()
         } catch (e: Exception) { /* incompatible cache: start fresh */ }
     }

@@ -32,7 +32,11 @@ object RailDebug {
         val lastNote: String,
         val pushes: Int = 0,
         val polls: Int = 0,
-        val emptyBodies: Int = 0
+        val emptyBodies: Int = 0,
+        /** 0x0740 frames written; compare with `polls` to spot a lost reply. */
+        val pollsSent: Int = 0,
+        /** Frames the stream parser had to throw away (byte loss / corruption). */
+        val badFrames: Int = 0
     )
 
     private val fmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
@@ -45,6 +49,8 @@ object RailDebug {
     private var pushes = 0
     private var polls = 0
     private var emptyBodies = 0
+    private var pollsSent = 0
+    private var badFrames = 0
     private var lastBodyMs = 0L
     private var lastNote = ""
 
@@ -100,14 +106,58 @@ object RailDebug {
             if (r.type == 1) {
                 val key = r.addr.toLong()
                 addrs[key] = (addrs[key] ?: 0) + 1
-                detail.append(" | t1 a=%d n=%d f=%d".format(
-                    Locale.US, r.addr.toLong(), r.bcd.length, r.functionBits
-                ))
+                detail.append(" | ").append(lbjPreview(r))
             } else {
-                detail.append(" | t2 n=%d".format(Locale.US, r.frame.size))
+                detail.append(" | TDCS ").append(r.frame.size).append('c')
             }
         }
         log(transport.ifEmpty { "LINK" }, detail.toString())
+    }
+
+    /** What the page carries, not its address alone: a 15-char short block
+     *  prints the three rows the operator compares against the radio's screen,
+     *  a detail block prints its train prefix. */
+    private fun lbjPreview(r: BleProtocol.RailRawRecord): String {
+        val addr = r.addr.toLong()
+        val s = r.bcd
+        if (addr <= 1234000L && s.length >= 15) {
+            val t = s.substring(0, 6).trim()
+            val sp = s.substring(6, 9).trim()
+            val km = s.substring(10, 15).trim()
+            val kmFmt = if (km.length == 5 && km.all { it.isDigit() }) {
+                km.substring(0, 4) + "." + km[4]
+            } else {
+                km
+            }
+            return "$addr ${s.length}c $t $sp $kmFmt".trim().replace("  ", " ")
+        }
+        if (addr >= 1234001L) {
+            /* A merged 65-char page also starts with the short half; the
+             * detail fields (and the prefix) are the last 50 characters. */
+            val d = if (s.length >= 65) s.substring(s.length - 50) else s
+            val p = if (d.length >= 4) try {
+                RailRecord.decodePref(d.toList()).trim()
+            } catch (_: Exception) {
+                ""
+            } else ""
+            return "$addr ${s.length}c $p".trim()
+        }
+        return "$addr ${s.length}c"
+    }
+
+    /** One 0x0740 written.  Kept separate from the received-body count so a
+     *  reply that never arrived (or arrived broken) is visible. */
+    @Synchronized
+    fun onPollSent() {
+        pollsSent++
+    }
+
+    /** The stream parser discarded a frame: byte loss on the wire, not a page
+     *  the radio never sent.  Log the first few only. */
+    @Synchronized
+    fun onBadFrame(text: String) {
+        badFrames++
+        if (badFrames <= 20) log("USB", "坏帧 #$badFrames：$text")
     }
 
     /** What ingest decided about one page. */
@@ -127,6 +177,8 @@ object RailDebug {
         pushes = 0
         polls = 0
         emptyBodies = 0
+        pollsSent = 0
+        badFrames = 0
         lastBodyMs = 0L
         lastNote = ""
         publish()
@@ -143,6 +195,9 @@ object RailDebug {
             .append(" · 轮询 ").append(polls)
             .append(" · 空轮询 ").append(emptyBodies)
             .append(" · 电台丢弃 ").append(drops).append('\n')
+        sb.append("已发轮询 ").append(pollsSent)
+            .append(" · 坏帧 ").append(badFrames)
+            .append(" · 地址数 ").append(addrs.size).append('\n')
         sb.append("地址统计: ").append(
             addrs.entries.sortedByDescending { it.value }
                 .joinToString(" ") { "${it.key}x${it.value}" }
@@ -165,7 +220,9 @@ object RailDebug {
             lastNote = lastNote,
             pushes = pushes,
             polls = polls,
-            emptyBodies = emptyBodies
+            emptyBodies = emptyBodies,
+            pollsSent = pollsSent,
+            badFrames = badFrames
         )
     }
 }

@@ -118,6 +118,7 @@ object UvVcpProtocol {
                 if (pos + 4 > bytes.size) break
                 val msgLen = readU16(bytes, pos + 2)
                 if (msgLen < 4 || msgLen > 512) {
+                    RailDebug.onBadFrame("长度字段 $msgLen @$pos")
                     pos += 2
                     continue
                 }
@@ -126,7 +127,13 @@ object UvVcpProtocol {
                 if ((bytes[pos + total - 2].toInt() and 0xFF) != 0xDC ||
                     (bytes[pos + total - 1].toInt() and 0xFF) != 0xBA
                 ) {
-                    pos += 2
+                    /* Byte loss on the wire (the K-head path busy-waits on TXE
+                     * and skips a byte on timeout): the length is still the
+                     * radio's, the footer has shifted.  Count it and skip the
+                     * whole claimed frame instead of rescanning byte by byte,
+                     * which would count the same damage dozens of times. */
+                    RailDebug.onBadFrame("帧尾不符 @$pos ${hex(bytes, pos, 20)}")
+                    pos += total
                     continue
                 }
                 val decoded = bytes.copyOfRange(pos + 4, pos + 4 + msgLen)
@@ -149,6 +156,16 @@ object UvVcpProtocol {
         @Synchronized
         fun reset() {
             buffer.reset()
+        }
+
+        private fun hex(b: ByteArray, from: Int, n: Int): String {
+            val sb = StringBuilder()
+            val to = minOf(b.size, from + n)
+            for (i in from until to) {
+                if (sb.isNotEmpty()) sb.append(' ')
+                sb.append("%02X".format(b[i].toInt() and 0xFF))
+            }
+            return sb.toString()
         }
     }
 
