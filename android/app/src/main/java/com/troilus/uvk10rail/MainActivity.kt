@@ -242,6 +242,7 @@ class MainActivity : ComponentActivity() {
                 val link by linkState.collectAsState()
                 val showRawOnly by settings.showRawOnly.collectAsState()
                 val railOverlay by settings.railOverlay.collectAsState()
+                val showDebug by settings.showDebug.collectAsState()
                 val fix by location.fix.collectAsState()
 
                 RailScreen(
@@ -249,6 +250,7 @@ class MainActivity : ComponentActivity() {
                     linkState = link,
                     showRawOnly = showRawOnly,
                     railOverlay = railOverlay,
+                    showDebug = showDebug,
                     bleDevices = scannedDevices.toList(),
                     usbDevices = usbDevices.toList(),
                     showBleDialog = showBleDialog.value,
@@ -270,6 +272,7 @@ class MainActivity : ComponentActivity() {
                     onDisconnect = ::disconnectActive,
                     onToggleRawOnly = { settings.setShowRawOnly(it) },
                     onToggleRailOverlay = { settings.setRailOverlay(it) },
+                    onToggleDebug = { settings.setShowDebug(it) },
                     onClear = { repo.clear() },
                     onDeleteRequest = { pendingDelete.value = it },
                     onDeleteConfirm = {
@@ -534,6 +537,7 @@ private fun RailScreen(
     linkState: LinkState,
     showRawOnly: Boolean,
     railOverlay: Boolean,
+    showDebug: Boolean,
     bleDevices: List<Pair<String, BluetoothDevice>>,
     usbDevices: List<UsbDevice>,
     showBleDialog: Boolean,
@@ -549,6 +553,7 @@ private fun RailScreen(
     onDisconnect: () -> Unit,
     onToggleRawOnly: (Boolean) -> Unit,
     onToggleRailOverlay: (Boolean) -> Unit,
+    onToggleDebug: (Boolean) -> Unit,
     onClear: () -> Unit,
     onDeleteRequest: (RailRecord) -> Unit,
     onDeleteConfirm: () -> Unit,
@@ -683,6 +688,7 @@ private fun RailScreen(
                     showRawOnly = showRawOnly,
                     lastAdded = lastAdded,
                     userFix = userFix,
+                    debugOpen = showDebug,
                     debug = debug,
                     onClearLog = { RailDebug.clear() },
                     onJumpToMap = { rec ->
@@ -722,11 +728,13 @@ private fun RailScreen(
                     linkState = linkState,
                     showRawOnly = showRawOnly,
                     railOverlay = railOverlay,
+                    showDebug = showDebug,
                     onOpenBle = onOpenBle,
                     onOpenUsb = onOpenUsb,
                     onDisconnect = onDisconnect,
                     onToggleRawOnly = onToggleRawOnly,
                     onToggleRailOverlay = onToggleRailOverlay,
+                    onToggleDebug = onToggleDebug,
                     onClear = onClear
                 )
             }
@@ -758,12 +766,13 @@ private fun RailListSub(
     showRawOnly: Boolean,
     lastAdded: Int,
     userFix: LocationTracker.Fix?,
+    debugOpen: Boolean,
     debug: RailDebug.Snapshot,
     onClearLog: () -> Unit,
     onJumpToMap: (RailRecord) -> Unit,
     onDeleteRequest: (RailRecord) -> Unit
 ) {
-    var logOpen by rememberSaveable { mutableStateOf(true) }
+    var logOpen by remember(debugOpen) { mutableStateOf(debugOpen) }
     /* version is a key too: a merge replaces the record instance, but keying
      * on it makes the list recompute even if some future path mutates in
      * place again. */
@@ -839,12 +848,14 @@ private fun RailListSub(
                 }
             }
         }
-        DebugPanel(
-            debug = debug,
-            open = logOpen,
-            onToggle = { logOpen = !logOpen },
-            onClear = onClearLog
-        )
+        if (debugOpen) {
+            DebugPanel(
+                debug = debug,
+                open = logOpen,
+                onToggle = { logOpen = !logOpen },
+                onClear = onClearLog
+            )
+        }
     }
 }
 
@@ -1212,7 +1223,6 @@ private fun RailMapSub(
     railOverlay: Boolean,
     onRequestLocation: () -> Unit
 ) {
-    var selectedTrain by remember { mutableStateOf(MapCameraState.selectedTrain) }
     var mapView by remember { mutableStateOf<RailMapView?>(null) }
     val context = LocalContext.current
     val tracks = remember(records, version) {
@@ -1233,11 +1243,6 @@ private fun RailMapSub(
             )
         }
     }
-    LaunchedEffect(tracks) {
-        if (selectedTrain != null && tracks.none { it.no == selectedTrain }) {
-            selectedTrain = null
-        }
-    }
     Column(Modifier.fillMaxSize().clipToBounds()) {
         Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
             AndroidView(
@@ -1246,10 +1251,6 @@ private fun RailMapSub(
             ) { view ->
                 view.setTracks(tracks)
                 view.setRailOverlay(railOverlay)
-                view.onTrainSelected = {
-                    selectedTrain = it
-                    MapCameraState.selectedTrain = it
-                }
                 if (userFix != null) {
                     view.setUserLocation(userFix.lat, userFix.lon, userFix.accuracy)
                 }
@@ -1294,16 +1295,6 @@ private fun RailMapSub(
                 )
             }
         }
-        if (selectedTrain != null) {
-            Row(
-                Modifier.fillMaxWidth().padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("已选：$selectedTrain", style = MaterialTheme.typography.bodySmall)
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { selectedTrain = null }) { Text("关闭") }
-            }
-        }
     }
 }
 
@@ -1312,11 +1303,13 @@ private fun SettingsSub(
     linkState: LinkState,
     showRawOnly: Boolean,
     railOverlay: Boolean,
+    showDebug: Boolean,
     onOpenBle: () -> Unit,
     onOpenUsb: () -> Unit,
     onDisconnect: () -> Unit,
     onToggleRawOnly: (Boolean) -> Unit,
     onToggleRailOverlay: (Boolean) -> Unit,
+    onToggleDebug: (Boolean) -> Unit,
     onClear: () -> Unit
 ) {
     var confirmClear by remember { mutableStateOf(false) }
@@ -1540,6 +1533,28 @@ private fun SettingsSub(
             }
         }
         item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("显示调试日志", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "记录页下方的接收/合并日志，默认关闭",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                    }
+                    Switch(checked = showDebug, onCheckedChange = onToggleDebug)
+                }
+            }
+        }
+        item {
             OutlinedButton(
                 onClick = { confirmClear = true },
                 modifier = Modifier.fillMaxWidth()
@@ -1556,7 +1571,7 @@ private fun SettingsSub(
                     Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("LBJ固件伴侣 0.0.8", fontWeight = FontWeight.SemiBold)
+                    Text("LBJ固件伴侣 0.0.7", fontWeight = FontWeight.SemiBold)
                     Text(
                         "K1 / K5 V3 可走 USB Type-C 直连或 K 头写频线；K10 Pro 可走蓝牙或 USB。",
                         fontSize = 12.sp,

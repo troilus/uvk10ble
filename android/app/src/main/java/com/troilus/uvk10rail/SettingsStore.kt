@@ -29,8 +29,19 @@ class SettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_RAIL_OVERLAY, value).apply()
     }
 
+    /** Receive/merge log under the record list; off by default. */
+    private val _showDebug =
+        MutableStateFlow(prefs.getBoolean(KEY_SHOW_DEBUG, false))
+    val showDebug: StateFlow<Boolean> = _showDebug
+
+    fun setShowDebug(value: Boolean) {
+        _showDebug.value = value
+        prefs.edit().putBoolean(KEY_SHOW_DEBUG, value).apply()
+    }
+
     private companion object {
         const val KEY_SHOW_RAW_ONLY = "show_raw_only"
         const val KEY_RAIL_OVERLAY = "rail_overlay"
+        const val KEY_SHOW_DEBUG = "show_debug"
     }
 }

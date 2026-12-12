@@ -48,15 +48,12 @@ class RailMapView @JvmOverloads constructor(
     /** Any visible Amap tile still missing; overlay downloads wait for it. */
     private var basePending = true
 
-    /** Set from Compose when a located LBJ row is tapped. */
-    var onTrainSelected: ((String) -> Unit)? = null
     /** Guards against re-centering on every recomposition.  Restored from the
      *  state object: the view is re-created on every tab switch and an old
      *  card-jump request must not fire again. */
     var appliedCenterSeq: Int = MapCameraState.appliedCenterSeq
+    /** Highlighted train (set when a record card is tapped, never on the map). */
     private var selectedTrain: String? = MapCameraState.selectedTrain
-    private data class Hit(val x: Float, val y: Float, val trainNo: String)
-    private var hitTargets: List<Hit> = emptyList()
 
     init {
         TileStore.init(context.applicationContext)
@@ -314,29 +311,12 @@ class RailMapView @JvmOverloads constructor(
             }
         })
 
-    private val tapGesture = GestureDetector(context,
-        object : GestureDetector.SimpleOnGestureListener() {
-            override fun onSingleTapUp(e: MotionEvent): Boolean {
-                val hit = hitTargets.minByOrNull {
-                    (it.x - e.x) * (it.x - e.x) + (it.y - e.y) * (it.y - e.y)
-                } ?: return false
-                if ((hit.x - e.x) * (hit.x - e.x) + (hit.y - e.y) * (hit.y - e.y) > 40f * 40f) {
-                    return false
-                }
-                selectedTrain = hit.trainNo
-                onTrainSelected?.invoke(hit.trainNo)
-                invalidate()
-                return true
-            }
-        })
-
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         scaleGesture.onTouchEvent(e)
         if (e.pointerCount == 1 && !scaleGesture.isInProgress) {
             scrollGesture.onTouchEvent(e)
         }
-        tapGesture.onTouchEvent(e)
         /* Remember where the operator left the map: the tab branch recreates
          * this view, and losing the camera made it jump back on every switch. */
         if (e.actionMasked == MotionEvent.ACTION_UP ||
@@ -558,7 +538,6 @@ class RailMapView @JvmOverloads constructor(
     }
 
     private fun drawTracks(canvas: Canvas) {
-        val hits = mutableListOf<Hit>()
         for (track in trains) {
             if (track.fixes.isEmpty()) continue
             val pts = track.fixes.map { fix ->
@@ -588,9 +567,7 @@ class RailMapView @JvmOverloads constructor(
                 p.first - tw / 2,
                 (top + bottom) / 2 - (labelPaint.descent() + labelPaint.ascent()) / 2,
                 labelPaint)
-            hits.add(Hit(p.first, (top + bottom) / 2, track.no))
         }
-        hitTargets = hits
     }
 
     /** Called from a TileStore worker thread: repaint on the UI thread. */
