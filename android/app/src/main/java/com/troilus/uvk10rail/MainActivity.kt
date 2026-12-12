@@ -1556,7 +1556,7 @@ private fun SettingsSub(
                     Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("LBJ固件伴侣 0.0.8", fontWeight = FontWeight.SemiBold)
+                    Text("LBJ固件伴侣 0.0.9", fontWeight = FontWeight.SemiBold)
                     Text(
                         "K1 / K5 V3 可走 USB Type-C 直连或 K 头写频线；K10 Pro 可走蓝牙或 USB。",
                         fontSize = 12.sp,

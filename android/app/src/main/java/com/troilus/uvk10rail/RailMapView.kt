@@ -444,12 +444,14 @@ class RailMapView @JvmOverloads constructor(
         val y1 = floor(tileY(latMin, nd)).toInt() + 1
 
         var issued = 0
+        var missing = 0
         for (ty in maxOf(0, y0)..minOf(n - 1, y1)) {
             for (tx in x0..x1) {
                 val wx = ((tx % n) + n) % n
                 val key = "orm/$z/$wx/$ty"
                 val bmp = TileStore.get(key, TileStore.Lane.OVERLAY)
                 if (bmp == null) {
+                    missing++
                     /* Wait for the street map, then start at most a dozen rail
                      * tiles per frame so the queue stays short.  Never call
                      * back with null: that used to invalidate in a loop. */
@@ -457,7 +459,7 @@ class RailMapView @JvmOverloads constructor(
                         issued++
                         TileStore.request(
                             key, ormUrl(wx, ty, z), TileStore.Lane.OVERLAY
-                        ) { b -> if (b != null) postInvalidate() }
+                        ) { b -> if (b != null) postInvalidateOnAnimation() }
                     }
                     continue
                 }
@@ -472,6 +474,28 @@ class RailMapView @JvmOverloads constructor(
                     RectF(sx - half, sy - half, sx + half, sy + half),
                     ormPaint
                 )
+            }
+        }
+        /* This level is complete: quietly fetch the next one so pinching in
+         * does not show a fresh round of empty space.  Six tiles per frame. */
+        if (missing == 0 && !basePending && z < ORM_MAX_Z) {
+            val z2 = z + 1
+            val n2 = 1 shl z2
+            val nd2 = n2.toDouble()
+            val px0 = floor((lonMin + 180) / 360 * nd2).toInt() - 1
+            val px1 = floor((lonMax + 180) / 360 * nd2).toInt() + 1
+            val py0 = floor(tileY(latMax, nd2)).toInt() - 1
+            val py1 = floor(tileY(latMin, nd2)).toInt() + 1
+            var queued = 0
+            outer@ for (ty in maxOf(0, py0)..minOf(n2 - 1, py1)) {
+                for (tx in px0..px1) {
+                    if (queued >= ORM_PREFETCH) break@outer
+                    val wx = ((tx % n2) + n2) % n2
+                    val key = "orm/$z2/$wx/$ty"
+                    if (TileStore.get(key, TileStore.Lane.OVERLAY) != null) continue
+                    TileStore.request(key, ormUrl(wx, ty, z2), TileStore.Lane.OVERLAY)
+                    queued++
+                }
             }
         }
         drawAttribution(canvas)
@@ -571,7 +595,7 @@ class RailMapView @JvmOverloads constructor(
 
     /** Called from a TileStore worker thread: repaint on the UI thread. */
     private fun tileLoaded(bmp: Bitmap?) {
-        if (bmp != null) postInvalidate()
+        if (bmp != null) postInvalidateOnAnimation()
     }
 
     companion object {
@@ -585,6 +609,8 @@ class RailMapView @JvmOverloads constructor(
         const val ORM_MIN_ZOOM = 10f
         /** Rail tiles started per frame, so the queue never floods. */
         const val ORM_PER_FRAME = 12
+        /** Next-level tiles fetched in the background once this one is done. */
+        const val ORM_PREFETCH = 6
         /** Display zoom may go past the tile level; the last real level is
          *  scaled up (overzoom) so pinch keeps working at street level. */
         const val MAX_ZOOM = 20f

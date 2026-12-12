@@ -44,8 +44,8 @@ object TileStore {
     }
 
     private val overlayMem: LruCache<String, Bitmap> by lazy {
-        val kb = (Runtime.getRuntime().maxMemory() / 1024 / 16).toInt()
-        object : LruCache<String, Bitmap>(kb.coerceIn(8 * 1024, 40 * 1024)) {
+        val kb = (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt()
+        object : LruCache<String, Bitmap>(kb.coerceIn(8 * 1024, 96 * 1024)) {
             override fun sizeOf(key: String, value: Bitmap) = value.byteCount / 1024
         }
     }
@@ -99,10 +99,16 @@ object TileStore {
                 if (last != null && SystemClock.elapsedRealtime() - last < RETRY_MS) {
                     return@execute
                 }
+                /* Rail tiles arrive at 512 px but are drawn at 256 px, so decode
+                 * them at half size: 1 MB -> 256 KB, which is what stopped the
+                 * overlay LRU from evicting tiles faster than they load. */
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = if (lane == Lane.OVERLAY) 2 else 1
+                }
                 val file = dir?.let { File(it, key) }
                 if (file != null && file.isFile) {
                     bmp = try {
-                        BitmapFactory.decodeFile(file.path)
+                        BitmapFactory.decodeFile(file.path, opts)
                     } catch (_: Exception) {
                         null
                     }
@@ -115,7 +121,7 @@ object TileStore {
                     } else {
                         failedAt.remove(key)
                         bmp = try {
-                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
                         } catch (_: Exception) {
                             null
                         }
