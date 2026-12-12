@@ -213,6 +213,14 @@ object TileStore {
  * from firing a second time.
  */
 object MapCameraState {
+    private const val PREFS = "lbj_companion"
+    private const val K_LAT = "map_lat"
+    private const val K_LON = "map_lon"
+    private const val K_ZOOM = "map_zoom"
+    private const val K_HAS_CENTER = "map_has_center"
+    private const val K_USER_MOVED = "map_user_moved"
+    private const val K_CENTERED = "map_centered_on_user"
+
     var lat = 35.0
     var lon = 105.0
     var zoom = 6f
@@ -220,4 +228,33 @@ object MapCameraState {
     var userMoved = false
     var centeredOnUser = false
     var selectedTrain: String? = null
+    /** seq of the card-jump request already applied.  Memory only: the view is
+     *  re-created on every tab switch and must not replay the old jump. */
+    var appliedCenterSeq = 0
+
+    /** Restore the last view; no-op on a fresh install. */
+    fun load(context: Context) {
+        val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!p.getBoolean(K_HAS_CENTER, false)) return
+        lat = Double.fromBits(p.getLong(K_LAT, lat.toRawBits()))
+        lon = Double.fromBits(p.getLong(K_LON, lon.toRawBits()))
+        zoom = p.getFloat(K_ZOOM, zoom)
+        hasCenter = true
+        userMoved = p.getBoolean(K_USER_MOVED, false)
+        /* A restored camera is a deliberate view: do not let the first GPS fix
+         * or a new train yank it away again.  The locate button still works. */
+        centeredOnUser = true
+    }
+
+    /** Persist after a drag, pinch, zoom button or programmatic center. */
+    fun save(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putLong(K_LAT, lat.toRawBits())
+            .putLong(K_LON, lon.toRawBits())
+            .putFloat(K_ZOOM, zoom)
+            .putBoolean(K_HAS_CENTER, hasCenter)
+            .putBoolean(K_USER_MOVED, userMoved)
+            .putBoolean(K_CENTERED, centeredOnUser)
+            .apply()
+    }
 }

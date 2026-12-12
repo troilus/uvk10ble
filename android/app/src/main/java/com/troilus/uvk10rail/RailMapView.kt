@@ -50,8 +50,10 @@ class RailMapView @JvmOverloads constructor(
 
     /** Set from Compose when a located LBJ row is tapped. */
     var onTrainSelected: ((String) -> Unit)? = null
-    /** Guards against re-centering on every recomposition. */
-    var appliedCenterSeq: Int = 0
+    /** Guards against re-centering on every recomposition.  Restored from the
+     *  state object: the view is re-created on every tab switch and an old
+     *  card-jump request must not fire again. */
+    var appliedCenterSeq: Int = MapCameraState.appliedCenterSeq
     private var selectedTrain: String? = MapCameraState.selectedTrain
     private data class Hit(val x: Float, val y: Float, val trainNo: String)
     private var hitTargets: List<Hit> = emptyList()
@@ -141,6 +143,7 @@ class RailMapView @JvmOverloads constructor(
         MapCameraState.userMoved = userMoved
         MapCameraState.centeredOnUser = centeredOnUser
         MapCameraState.selectedTrain = selectedTrain
+        MapCameraState.save(context)
     }
 
     /** Phone fix (WGS-84): draw the dot; center once on the first fix. */

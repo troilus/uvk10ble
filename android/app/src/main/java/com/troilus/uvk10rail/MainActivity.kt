@@ -229,6 +229,8 @@ class MainActivity : ComponentActivity() {
         /* Before any map view exists: Settings shows the cache size even when
          * the operator has not opened the map tab yet. */
         TileStore.init(applicationContext)
+        /* Restore the last map view (center/zoom) across process restarts. */
+        MapCameraState.load(applicationContext)
 
         registerUsbReceiver()
         refreshUsbDevices()
@@ -1254,6 +1256,7 @@ private fun RailMapSub(
                 if (centerRequest != null && view.appliedCenterSeq != centerRequest.seq) {
                     view.setCenter(centerRequest.lat, centerRequest.lon)
                     view.appliedCenterSeq = centerRequest.seq
+                    MapCameraState.appliedCenterSeq = centerRequest.seq
                 }
             }
             Column(
@@ -1553,7 +1556,7 @@ private fun SettingsSub(
                     Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("LBJ固件伴侣 0.0.7", fontWeight = FontWeight.SemiBold)
+                    Text("LBJ固件伴侣 0.0.8", fontWeight = FontWeight.SemiBold)
                     Text(
                         "K1 / K5 V3 可走 USB Type-C 直连或 K 头写频线；K10 Pro 可走蓝牙或 USB。",
                         fontSize = 12.sp,
