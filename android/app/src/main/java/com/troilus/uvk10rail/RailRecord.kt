@@ -158,7 +158,7 @@ data class RailRecord(
                 trainKey.isNotEmpty() -> "lbj-trn-$trainKey"
                 else -> "lbj-tmp-$id"
             }
-            Kind.TDCS -> "tdcs-$trainClass-$trainNumber"
+            Kind.TDCS -> "tdcs-$trainNumber"
         }
 
     private fun rebuildTrainNo() {
@@ -173,8 +173,13 @@ data class RailRecord(
      *  fields, so each side only writes what it actually carries. */
     fun merge(other: RailRecord) {
         if (other.kind != kind) return
-        if (other.timeMs > timeMs) timeMs = other.timeMs
-        rssi = other.rssi
+        /* Only the newer page owns the receive time and the RSSI: the load-time
+         * TDCS fold merges old duplicates into the newest card, and the older
+         * ones must not overwrite the signal reading of the latest frame. */
+        if (other.timeMs >= timeMs) {
+            timeMs = other.timeMs
+            rssi = other.rssi
+        }
         hits += other.hits
         quality = maxOf(quality, other.quality)
         if (rawPageTimes.size != rawPages.size) {
@@ -242,7 +247,10 @@ data class RailRecord(
                     direction = other.direction
                     trainKey = other.trainKey
                     trainNumber = other.trainNumber
-                    trainClass = other.trainClass
+                    /* Same train number by definition here; do not let a
+                     * frame whose class letters failed to decode blank out a
+                     * good prefix (weak signal used to leave just "846"). */
+                    if (other.trainClass.isNotEmpty()) trainClass = other.trainClass
                     locoType = other.locoType
                     locoNo = other.locoNo
                     station = other.station

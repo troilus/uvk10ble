@@ -107,7 +107,7 @@ class RailRepository(private val context: Context) {
              * a detail page has no train number of its own, and printing the
              * borrowed one here is what made two cards look identical. */
             val own = when {
-                raw.type == 2 -> "t2 ${raw.frame.size}c"
+                raw.type == 2 -> "t2 ${rec.displayTrain} ${raw.frame.size}c"
                 rec.hasShort && rec.hasDetail -> "短+详 ${rec.trainKey} ${rec.trainPrefix.trim()}"
                 rec.hasDetail -> "详 " + rec.trainPrefix.trim().ifEmpty { "无前缀" } +
                     (if (rec.registration.isNotEmpty()) " 车号${rec.registration}" else "")
@@ -198,13 +198,20 @@ class RailRepository(private val context: Context) {
             }
             return null
         }
-        val i = list.indexOfFirst { item ->
-            item.kind == RailRecord.Kind.TDCS &&
-            item.trainClass == rec.trainClass &&
-            item.trainNumber == rec.trainNumber &&
-            kotlin.math.abs(item.timeMs - rec.timeMs) <= 30_000L
+        /* TDCS: one card per train number, forever.  The radio sends the same
+         * frame every time the train reports, and the old 30-second window
+         * plus an exact class match made each report start a new card as soon
+         * as the gap grew or one frame's class letters decoded badly.  The
+         * card keeps the newest frame (merge() copies the whole record), and
+         * a number that failed to decode (0) still starts its own card. */
+        if (rec.trainNumber > 0) {
+            val i = list.indexOfFirst { item ->
+                item.kind == RailRecord.Kind.TDCS &&
+                item.trainNumber == rec.trainNumber
+            }
+            if (i >= 0) return i
         }
-        return if (i >= 0) i else null
+        return null
     }
 
     /** Insert or update one train entry.  Returns a short verdict for the log,
@@ -286,6 +293,21 @@ class RailRepository(private val context: Context) {
                 }
             }
             i++
+        }
+        /* Same cleanup for TDCS: older builds started a new card whenever the
+         * 30 s window expired, so one train can sit in the list ten times.
+         * Keep the newest card of each number and fold the rest into it. */
+        val groups = list
+            .filter { it.kind == RailRecord.Kind.TDCS && it.trainNumber > 0 }
+            .groupBy { it.trainNumber }
+        for (group in groups.values) {
+            if (group.size < 2) continue
+            val keep = group.maxByOrNull { it.timeMs } ?: continue
+            for (other in group) {
+                if (other === keep) continue
+                list.remove(other)
+                keep.merge(other)
+            }
         }
     }
 
