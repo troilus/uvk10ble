@@ -69,6 +69,7 @@ class UsbRailLink(private val context: Context) {
 
     @Volatile private var deviceLabel = "USB"
     @Volatile private var firmwareVersion = ""
+    @Volatile private var lastReplyMs = 0L
 
     private val _state = MutableStateFlow<UsbState>(UsbState.Disconnected)
     val state: StateFlow<UsbState> = _state
@@ -191,22 +192,50 @@ class UsbRailLink(private val context: Context) {
 
     private suspend fun runSession(device: UsbDevice) {
         coroutineScope {
+            RailDebug.note("USB 打开 ${deviceName(device)} · ${tag(device)}")
             val sessionPipe = openPipe(device)
             pipe = sessionPipe
+            lastReplyMs = 0L
+            RailDebug.note("USB 串口已打开，开始握手")
 
             val connected = CompletableDeferred<Unit>()
             val reader = launch { readLoop(sessionPipe, connected) }
             val poller = launch {
+                var lastHandshake = System.currentTimeMillis()
                 write(sessionPipe, UvVcpProtocol.makeDevInfo())
                 while (isActive) {
+                    val now = System.currentTimeMillis()
+                    /* The web TNC re-handshakes instead of trusting a link that
+                     * went quiet: the radio's command reader drops the session
+                     * after a while and then never answers another poll. */
+                    if (now - lastReplyMs > 2000 && now - lastHandshake > 3000) {
+                        parser.reset()
+                        write(sessionPipe, UvVcpProtocol.makeDevInfo())
+                        lastHandshake = now
+                        RailDebug.log("USB", "→ 0x0514 重新握手（2 s 无回包）")
+                    }
+                    val before = lastReplyMs
+                    val cycleStart = System.currentTimeMillis()
                     write(sessionPipe, UvVcpProtocol.makeMonitorPoll())
-                    delay(200)
+                    /* One outstanding poll at a time: the reply path drops a
+                     * frame when the IN endpoint is still busy, and a blind
+                     * 200 ms stream loses whole pages on this radio. */
+                    val deadline = cycleStart + 150
+                    while (isActive && System.currentTimeMillis() < deadline &&
+                        lastReplyMs == before) {
+                        delay(10)
+                    }
+                    /* Same 5 Hz cadence as the web TNC; the reply arrives in a
+                     * few ms, the rest of the period is idle. */
+                    val spent = System.currentTimeMillis() - cycleStart
+                    if (spent < 200) delay(200 - spent)
                 }
             }
             val handshake = withTimeoutOrNull(4000) { connected.await() }
             if (handshake == null) {
                 _state.value =
                     UsbState.Error("未收到电台回复（请确认固件支持 0x0740，且波特率匹配）")
+                RailDebug.note("USB 握手超时：4 s 内没有任何 0x0741/0x0515 回复")
                 poller.cancel()
                 reader.cancel()
                 return@coroutineScope
@@ -285,7 +314,9 @@ class UsbRailLink(private val context: Context) {
                 "打开串口失败：${e.message ?: "被其他 App 占用"}"
             )
         }
-        return SerialPipe(conn, port)
+        return SerialPipe(conn, port).also {
+            RailDebug.log("USB", "K 头串口已打开 38400 8N1")
+        }
     }
 
     private fun findEndpoints(device: UsbDevice): Endpoints? {
@@ -331,16 +362,23 @@ class UsbRailLink(private val context: Context) {
         connected: CompletableDeferred<Unit>
     ) {
         val buffer = ByteArray(8192)
+        var fails = 0
         while (currentCoroutineContext().isActive) {
             val n = try {
                 sessionPipe.read(buffer)
             } catch (e: Exception) {
                 if (!currentCoroutineContext().isActive) break
-                Log.w(tag, "read: ${e.message}")
-                delay(50)
+                fails++
+                RailDebug.log("USB", "读失败 #$fails：${e.message}")
+                if (fails >= 20) {
+                    _state.value = UsbState.Error("USB 读取中断，请重新连接")
+                    break
+                }
+                delay(100)
                 continue
             }
             if (n > 0) {
+                fails = 0
                 for (frame in parser.append(buffer.copyOf(n))) {
                     handle(frame, connected)
                 }
@@ -349,9 +387,11 @@ class UsbRailLink(private val context: Context) {
     }
 
     private fun handle(frame: UvVcpProtocol.Frame, connected: CompletableDeferred<Unit>) {
+        lastReplyMs = System.currentTimeMillis()
         when (frame.cmd) {
             UvVcpProtocol.REP_DEV_INFO -> {
                 firmwareVersion = UvVcpProtocol.versionOf(frame.body)
+                RailDebug.log("USB", "← 0x0515 ${frame.body.size}B “$firmwareVersion”")
                 if (_state.value is UsbState.Connected) {
                     _state.value = UsbState.Connected(deviceLabel, firmwareVersion)
                 }
@@ -361,6 +401,7 @@ class UsbRailLink(private val context: Context) {
                 markConnected(connected)
                 _bodies.tryEmit(BleProtocol.parseRailBody(frame.body))
             }
+            else -> RailDebug.log("USB", "← 未处理命令 0x%04X ${frame.body.size}B".format(frame.cmd))
         }
     }
 
@@ -372,7 +413,11 @@ class UsbRailLink(private val context: Context) {
     }
 
     private fun write(sessionPipe: Pipe, bytes: ByteArray) {
-        synchronized(writeLock) { sessionPipe.write(bytes) }
+        try {
+            synchronized(writeLock) { sessionPipe.write(bytes) }
+        } catch (e: Exception) {
+            RailDebug.log("USB", "写失败：${e.message}")
+        }
     }
 
     private fun closePipe() {

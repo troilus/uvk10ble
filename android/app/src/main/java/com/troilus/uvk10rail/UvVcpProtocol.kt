@@ -88,6 +88,7 @@ object UvVcpProtocol {
     class StreamParser {
         private val buffer = java.io.ByteArrayOutputStream()
 
+        @Synchronized
         fun append(chunk: ByteArray): List<Frame> {
             if (chunk.isEmpty()) return emptyList()
             buffer.write(chunk)
@@ -142,6 +143,12 @@ object UvVcpProtocol {
             }
             if (pos < bytes.size) buffer.write(bytes, pos, bytes.size - pos)
             return frames
+        }
+
+        /** Throw away a half frame: used when the link is re-handshaked. */
+        @Synchronized
+        fun reset() {
+            buffer.reset()
         }
     }
 

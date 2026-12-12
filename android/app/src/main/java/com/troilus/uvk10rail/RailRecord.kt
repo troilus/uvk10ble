@@ -35,6 +35,15 @@ data class RailRecord(
     /** 0 = report-grade, 1 = low quality, 2 = raw-only (app-side gate). */
     var quality: Int = 0,
 
+    /* Short half borrowed from the previous short page.  A detail block has no
+     * train number, and the radio's own screen fills the three short rows from
+     * the session it kept (lbj_dual.c format(): `sb = own_short ? b : g.sess`).
+     * Display only: these must never become a merge key, or two trains heard
+     * within the same session would be filed as one. */
+    var sessTrainKey: String = "",
+    var sessSpeed: String = "-",
+    var sessKm: String = "-",
+
     // LBJ detail
     var address: UInt = 0u,
     var funcBits: Int = 0,
@@ -97,10 +106,17 @@ data class RailRecord(
     /** D + 0000846 -> D846 (leading zeroes dropped), per the TNC page header. */
     val displayTrain: String
         get() = when (kind) {
-            Kind.LBJ -> if (trainKey.isEmpty()) trainNo else
-                RailTrainType.displayTrain(trainPrefix, trainKey)
+            Kind.LBJ -> {
+                val key = if (trainKey.isNotEmpty()) trainKey else sessTrainKey
+                if (key.isEmpty()) trainNo
+                else RailTrainType.displayTrain(trainPrefix, key)
+            }
             Kind.TDCS -> RailTrainType.displayTrain(trainClass, trainNumber.toString())
         }
+
+    /** Speed/km as shown on the card: own short half, else the borrowed one. */
+    val shownSpeed: String get() = if (speed != "-") speed else sessSpeed
+    val shownKm: String get() = if (km != "-") km else sessKm
 
     /** Stable key for upsert merging (K1 history_merge priority). */
     val mergeKey: String
@@ -133,17 +149,27 @@ data class RailRecord(
         if (rawPages.size > 20) {
             rawPages = rawPages.takeLast(20).toMutableList()
         }
+        if (sessTrainKey.isEmpty() && other.sessTrainKey.isNotEmpty()) {
+            sessTrainKey = other.sessTrainKey
+            sessSpeed = other.sessSpeed
+            sessKm = other.sessKm
+        }
 
         when (kind) {
             Kind.LBJ -> {
                 if (other.hasShort) {
-                    val wasShort = hasShort
                     hasShort = true
-                    other.lastShortTime?.let { lastShortTime = it }
+                    /* The short half owns the train number, speed and km post,
+                     * and a fresh report replaces the ones the entry carried:
+                     * the radio copies them unconditionally when it absorbs a
+                     * short block (lbj_dual.c 1701-1731), otherwise the card
+                     * keeps yesterday's train number forever. */
+                    other.lastShortTime?.let {
+                        lastShortTime = maxOf(lastShortTime ?: 0L, it)
+                    }
                     if (other.trainKey.isNotEmpty()) {
-                        // A registration-matched detail absorbs a short-only entry.
-                        if (!wasShort || trainKey.isEmpty()) trainKey = other.trainKey
-                        trainNumber = trainKey.toIntOrNull() ?: 0
+                        trainKey = other.trainKey
+                        trainNumber = other.trainNumber
                     }
                     if (other.direction != "--") direction = other.direction
                     if (other.speed != "-") speed = other.speed
@@ -153,7 +179,9 @@ data class RailRecord(
                 }
                 if (other.hasDetail) {
                     hasDetail = true
-                    other.lastDetailTime?.let { lastDetailTime = it }
+                    other.lastDetailTime?.let {
+                        lastDetailTime = maxOf(lastDetailTime ?: 0L, it)
+                    }
                     if (other.trainPrefix.isNotEmpty()) trainPrefix = other.trainPrefix
                     if (other.registration.isNotEmpty()) registration = other.registration
                     if (other.model != "--") model = other.model
@@ -320,15 +348,20 @@ data class RailRecord(
         fun lbj(
             raw: BleProtocol.RailRawRecord,
             rssi: Int = 0,
-            nowMs: Long = System.currentTimeMillis()
+            nowMs: Long = System.currentTimeMillis(),
+            sess: String? = null
         ): RailRecord {
             val chars = raw.bcd.toList()
             val len = chars.size
             val addr = raw.addr
-            val known = isLbj(addr)
-            val merged = known && len >= DET_MERGED
-            val detailPage = known && addr >= 1234001u && len >= DET_MIN
-            val shortPage = known && addr <= 1234000u && len >= DET_MIN
+            /* Report classification only for the four report addresses, exactly
+             * like the TNC page's isLbj(); the rest of the family (1233980..
+             * 1234020) is still forwarded by the radio and kept as raw-only, so
+             * it must not vanish silently.  1234008 is the time broadcast. */
+            val report = isLbj(addr)
+            val merged = report && len >= DET_MERGED
+            val detailPage = report && addr >= 1234001u && len >= DET_MIN
+            val shortPage = report && addr <= 1234000u && len >= DET_MIN
             val hasDetail = merged || detailPage
             val hasShort = merged || shortPage
 
@@ -355,7 +388,7 @@ data class RailRecord(
             val lost = chars.count { it == '?' }
             val low = 2 * lost > chars.size && !(
                 chars.size >= 15 && hasShort && chars.take(9).count { it == '?' } <= 2)
-            r.quality = if (!hasShort && !hasDetail) 2 else if (low) 1 else 0
+            r.quality = if (hasShort || hasDetail) (if (low) 1 else 0) else 2
 
             if (hasDetail) {
                 val d = detailCells
@@ -387,6 +420,21 @@ data class RailRecord(
                 if (sb.size >= 15 && bcdpad(sb.subList(10, 15), 5)) {
                     val k = sb.subList(10, 15)
                     r.km = k.take(4).joinToString("") + "." + k[4]
+                }
+            } else if (hasDetail && sess != null && sess.length >= 15) {
+                /* The radio's live page shows the last short block it heard under
+                 * a detail that arrived without one (g.sess).  Borrow the three
+                 * short rows for display only - trainKey stays empty so this
+                 * page can never claim that train for merging. */
+                val sb = sess.toList()
+                val digits = sb.take(6).filter { it != ' ' && it != '?' }.joinToString("")
+                if (digits.isNotEmpty()) r.sessTrainKey = digits
+                if (sb.size >= 9 && bcdpad(sb.subList(6, 9), 3)) {
+                    r.sessSpeed = digv(sb.subList(6, 9), 3).toString()
+                }
+                if (sb.size >= 15 && bcdpad(sb.subList(10, 15), 5)) {
+                    val k = sb.subList(10, 15)
+                    r.sessKm = k.take(4).joinToString("") + "." + k[4]
                 }
             }
             r.rebuildTrainNo()

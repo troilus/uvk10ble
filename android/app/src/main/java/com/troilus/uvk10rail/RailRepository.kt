@@ -1,11 +1,18 @@
 package com.troilus.uvk10rail
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import kotlin.math.abs
 
 /**
  * Holds the merged per-train page list and persists it to a small JSON file
@@ -21,8 +28,19 @@ class RailRepository(private val context: Context) {
     val version: StateFlow<Int> = _version
 
     private val file get() = File(context.filesDir, "rail_records.json")
+    private val tmpFile get() = File(context.filesDir, "rail_records.json.tmp")
 
-    init { load() }
+    /** Last short page heard, for the display-only borrow of a detail page. */
+    private var sessShort: String? = null
+    private var sessAt = 0L
+
+    private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var saveJob: Job? = null
+
+    init {
+        load()
+        RailDebug.note("载入 ${_records.value.size} 条历史记录")
+    }
 
     /** Military train-number blocks are dropped before a record is built —
      *  the firmware pushes raw pages before its own optional HIDE9 gate. */
@@ -45,32 +63,84 @@ class RailRepository(private val context: Context) {
         return false
     }
 
-    fun ingest(body: BleProtocol.RailBody) {
+    fun ingest(body: BleProtocol.RailBody, transport: String = "", cmd: Int = 0x0741) {
+        RailDebug.onBody(transport, cmd, body)
         var changed = false
         for (raw in body.records) {
-            if (isBlockedRaw(raw)) continue
+            if (raw.type == 1 && raw.addr == 1234008u) {
+                RailDebug.onRecord("t1 a=1234008 授时页，跳过")
+                continue
+            }
+            if (isBlockedRaw(raw)) {
+                RailDebug.onRecord("t${raw.type} 军列号过滤")
+                continue
+            }
             val rec = when (raw.type) {
-                1 -> RailRecord.lbj(raw, rssi = body.rssi)
+                1 -> RailRecord.lbj(raw, rssi = body.rssi, sess = sessShort)
                 2 -> RailRecord.tdcs(raw, rssi = body.rssi)
                 else -> null
             } ?: continue
-            if (upsert(rec)) changed = true
+
+            if (rec.kind == RailRecord.Kind.LBJ && rec.hasShort &&
+                rec.trainKey.isNotEmpty() && rec.bcd.length >= 15) {
+                sessShort = rec.bcd.substring(0, 15)
+                sessAt = rec.timeMs
+            }
+
+            val half = when {
+                rec.hasShort && rec.hasDetail -> "短+详"
+                rec.hasShort -> "短"
+                rec.hasDetail -> "详"
+                else -> "raw"
+            }
+            val verdict = upsert(rec)
+            val desc = if (raw.type == 2) {
+                "t2 车次 ${rec.displayTrain} n=${raw.frame.size}"
+            } else {
+                "t1 a=${rec.address} n=${rec.bcd.length} $half ${rec.displayTrain}"
+            }
+            RailDebug.onRecord("$desc -> $verdict")
+            if (verdict.isNotEmpty()) changed = true
         }
         if (changed) {
             if (_records.value.size > 300) {
                 _records.value = _records.value.take(300).toMutableList()
             }
             _version.value = _version.value + 1
-            save(_records.value)
+            scheduleSave()
         }
     }
 
-    /** Priority follows the firmware: 8-digit registration, then 6-digit
-     *  train number, then a 2 s window while the other half is still
-     *  waiting (TDCS uses the same class+number inside 30 s). */
+    /** True when two pages are close enough to be the two halves of one report. */
+    private fun inWindow(a: Long, b: Long): Boolean = abs(a - b) <= 2000L
+
+    /** Priority: the short page that just arrived (the pair is sent back to
+     *  back), then the 8-digit registration, then the 6-digit train number.
+     *  The registration card can be from an older report, and matching it
+     *  first used to file today's detail there while the fresh short page
+     *  stayed half-empty - the radio's own screen shows the pair. */
     private fun entryIndex(rec: RailRecord): Int? {
         val list = _records.value
         if (rec.kind == RailRecord.Kind.LBJ) {
+            if (rec.hasDetail && !rec.hasShort) {
+                val i = list.indexOfFirst { item ->
+                    item.kind == RailRecord.Kind.LBJ &&
+                    item.hasShort && !item.hasDetail &&
+                    inWindow(item.lastShortTime ?: item.timeMs, rec.timeMs)
+                }
+                if (i >= 0) return i
+                /* The short half was already folded into an entry that carries
+                 * a detail from an older report (train-number match).  Follow
+                 * the short block that just arrived unless the registrations
+                 * contradict each other. */
+                val recent = list.indexOfFirst { item ->
+                    item.kind == RailRecord.Kind.LBJ && item.hasShort &&
+                    inWindow(item.lastShortTime ?: item.timeMs, rec.timeMs) &&
+                    (item.registration.isEmpty() || rec.registration.isEmpty() ||
+                        item.registration == rec.registration)
+                }
+                if (recent >= 0) return recent
+            }
             if (rec.registration.isNotEmpty()) {
                 val i = list.indexOfFirst {
                     it.kind == RailRecord.Kind.LBJ && it.registration == rec.registration
@@ -84,13 +154,15 @@ class RailRepository(private val context: Context) {
                 }
                 if (i >= 0) return i
             }
-            return list.indexOfFirst { item ->
-                if (item.kind != RailRecord.Kind.LBJ) return@indexOfFirst false
-                if (kotlin.math.abs(item.timeMs - rec.timeMs) > 2000L) return@indexOfFirst false
-                if (rec.hasShort && !rec.hasDetail) return@indexOfFirst item.hasDetail && !item.hasShort
-                if (rec.hasDetail && !rec.hasShort) return@indexOfFirst item.hasShort && !item.hasDetail
-                false
-            }.let { if (it >= 0) it else null }
+            if (rec.hasShort && !rec.hasDetail) {
+                val i = list.indexOfFirst { item ->
+                    item.kind == RailRecord.Kind.LBJ &&
+                    item.hasDetail && !item.hasShort &&
+                    inWindow(rec.timeMs, item.lastDetailTime ?: item.timeMs)
+                }
+                if (i >= 0) return i
+            }
+            return null
         }
         val i = list.indexOfFirst { item ->
             item.kind == RailRecord.Kind.TDCS &&
@@ -101,46 +173,47 @@ class RailRepository(private val context: Context) {
         return if (i >= 0) i else null
     }
 
-    /** Insert or update one train entry.  A detail page that learned the
-     *  registration also absorbs a short-only entry for the same train. */
-    private fun upsert(rec: RailRecord): Boolean {
-        // Always publish a new list instance: mutating the old one in place
-        // would not emit a StateFlow update to the Compose list.
+    /** Insert or update one train entry.  Returns a short verdict for the log,
+     *  or "" when nothing changed. */
+    private fun upsert(rec: RailRecord): String {
         val list = _records.value.toMutableList()
         val idx = entryIndex(rec)
-        if (idx != null) {
-            list[idx].merge(rec)
-            val merged = list.removeAt(idx)
-            list.add(0, merged)
-
-            if (rec.kind == RailRecord.Kind.LBJ && rec.registration.isNotEmpty()) {
-                val absorbed = list[0]
-                val rest = mutableListOf<RailRecord>()
-                val key = absorbed.trainKey
-                for (item in list.drop(1)) {
-                    if (item.kind == RailRecord.Kind.LBJ && !item.hasDetail &&
-                        item.trainKey.isNotEmpty() && item.trainKey == key
-                    ) {
-                        absorbed.merge(item)
-                    } else {
-                        rest.add(item)
-                    }
-                }
-                _records.value = (listOf(absorbed) + rest).toMutableList()
-            } else {
-                _records.value = list
-            }
-        } else {
+        if (idx == null) {
             list.add(0, rec)
             _records.value = list
+            return "新卡 ${rec.displayTrain}" + if (rec.quality == 2) "（仅原始码）" else ""
         }
-        return true
+
+        list[idx].merge(rec)
+        val merged = list.removeAt(idx)
+        list.add(0, merged)
+
+        /* The registration card was born from a detail page alone (its short
+         * half never arrived) and the fresh short page is still unpaired: the
+         * radio copies that short block into the same entry and drops the
+         * duplicate (lbj_dual.c 1701-1731). */
+        if (rec.kind == RailRecord.Kind.LBJ && rec.registration.isNotEmpty() &&
+            !merged.hasShort) {
+            val sh = list.indexOfFirst { item ->
+                item.kind == RailRecord.Kind.LBJ &&
+                item !== merged && item.hasShort && !item.hasDetail &&
+                inWindow(item.lastShortTime ?: item.timeMs, rec.timeMs)
+            }
+            if (sh > 0) {
+                val shortOnly = list.removeAt(sh)
+                merged.merge(shortOnly)
+            }
+        }
+        _records.value = list
+        return "并入 ${list[0].displayTrain}"
     }
 
     fun clear() {
         _records.value = mutableListOf()
         _version.value = _version.value + 1
-        save(emptyList())
+        sessShort = null
+        sessAt = 0L
+        scheduleSave()
     }
 
     /** Remove one card (long-press delete). */
@@ -149,11 +222,22 @@ class RailRepository(private val context: Context) {
         if (list.removeAll { it.id == id }) {
             _records.value = list
             _version.value = _version.value + 1
-            save(list)
+            scheduleSave()
         }
     }
 
-    private fun save(list: List<RailRecord>) {
+    /** Coalesce bursts: the UI thread no longer writes the whole JSON file on
+     *  every page, which used to stall the 5 Hz collect and drop bodies. */
+    private fun scheduleSave() {
+        val snapshot = _records.value.toList()
+        saveJob?.cancel()
+        saveJob = saveScope.launch {
+            delay(400)
+            writeJson(snapshot)
+        }
+    }
+
+    private fun writeJson(list: List<RailRecord>) {
         try {
             val arr = JSONArray()
             for (r in list) {
@@ -165,6 +249,8 @@ class RailRepository(private val context: Context) {
                 o.put("routeName", r.routeName); o.put("model", r.model)
                 o.put("trainKey", r.trainKey); o.put("trainPrefix", r.trainPrefix)
                 o.put("trainNumber", r.trainNumber)
+                o.put("sessTrainKey", r.sessTrainKey)
+                o.put("sessSpeed", r.sessSpeed); o.put("sessKm", r.sessKm)
                 o.put("hasShort", r.hasShort); o.put("hasDetail", r.hasDetail)
                 o.put("registration", r.registration)
                 r.lastShortTime?.let { o.put("lastShortTime", it) }
@@ -195,8 +281,14 @@ class RailRepository(private val context: Context) {
                 }
                 arr.put(o)
             }
-            file.writeText(arr.toString())
-        } catch (e: Exception) { /* best effort */ }
+            tmpFile.writeText(arr.toString())
+            if (!tmpFile.renameTo(file)) {
+                file.writeText(arr.toString())
+                tmpFile.delete()
+            }
+        } catch (e: Exception) {
+            RailDebug.log("DB", "写文件失败：${e.message}")
+        }
     }
 
     private fun load() {
@@ -225,6 +317,9 @@ class RailRepository(private val context: Context) {
                     trainKey = o.optString("trainKey", ""),
                     trainPrefix = o.optString("trainPrefix", ""),
                     trainNumber = o.optInt("trainNumber"),
+                    sessTrainKey = o.optString("sessTrainKey", ""),
+                    sessSpeed = o.optString("sessSpeed", "-"),
+                    sessKm = o.optString("sessKm", "-"),
                     hasShort = o.optBoolean("hasShort"),
                     hasDetail = o.optBoolean("hasDetail"),
                     registration = o.optString("registration", ""),

@@ -20,6 +20,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +37,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -81,7 +83,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -268,12 +272,16 @@ class MainActivity : ComponentActivity() {
                 if (f.cmd == BleProtocol.IND_RAIL_PUSH ||
                     f.cmd == BleProtocol.REP_RAIL_POLL
                 ) {
-                    repo.ingest(BleProtocol.parseRailBody(f.body))
+                    repo.ingest(
+                        BleProtocol.parseRailBody(f.body),
+                        transport = "BLE",
+                        cmd = f.cmd
+                    )
                 }
             }
         }
         lifecycleScope.launch {
-            usb.bodies.collect { repo.ingest(it) }
+            usb.bodies.collect { repo.ingest(it, transport = "USB", cmd = 0x0741) }
         }
         lifecycleScope.launch {
             ble.state.collect { s ->
@@ -505,6 +513,7 @@ private fun RailScreen(
     var locationAsked by rememberSaveable { mutableStateOf(false) }
     val records by repo.records.collectAsState()
     val version by repo.version.collectAsState()
+    val debug by RailDebug.state.collectAsState()
     var mapCenter by remember { mutableStateOf<MapCenter?>(null) }
     var centerSeq by remember { mutableIntStateOf(0) }
 
@@ -624,6 +633,8 @@ private fun RailScreen(
                 0 -> RailListSub(
                     records = records,
                     showRawOnly = showRawOnly,
+                    debug = debug,
+                    onClearLog = { RailDebug.clear() },
                     onJumpToMap = { rec ->
                         val lat = rec.latitude
                         val lon = rec.longitude
@@ -677,41 +688,159 @@ private fun LinkDot(state: LinkState) {
 private fun RailListSub(
     records: List<RailRecord>,
     showRawOnly: Boolean,
+    debug: RailDebug.Snapshot,
+    onClearLog: () -> Unit,
     onJumpToMap: (RailRecord) -> Unit,
     onDeleteRequest: (RailRecord) -> Unit
 ) {
+    var logOpen by rememberSaveable { mutableStateOf(true) }
     val visible = remember(records, showRawOnly) {
         if (showRawOnly) records else records.filter { it.quality != 2 }
     }
-    if (visible.isEmpty()) {
-        Box(Modifier.fillMaxSize(), Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(
-                    Icons.Filled.Train,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.size(44.dp)
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    if (records.isEmpty()) {
-                        "暂无列车预警/车次号校核记录\n连接蓝牙或 USB 后实时出现"
-                    } else {
-                        "仅原始码记录已隐藏\n可在设置中打开"
-                    },
-                    color = MaterialTheme.colorScheme.outline,
-                    style = MaterialTheme.typography.bodyMedium
-                )
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxWidth().weight(1f)) {
+            if (visible.isEmpty()) {
+                Column(
+                    Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        Icons.Filled.Train,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.size(44.dp)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        if (records.isEmpty()) {
+                            "暂无列车预警/车次号校核记录\n连接蓝牙或 USB 后实时出现"
+                        } else {
+                            "仅原始码记录已隐藏\n可在设置中打开"
+                        },
+                        color = MaterialTheme.colorScheme.outline,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            } else {
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(vertical = 6.dp)
+                ) {
+                    items(visible, key = { it.id }) { r ->
+                        RailCard(r, onJumpToMap, onDeleteRequest)
+                    }
+                }
             }
         }
-        return
+        DebugPanel(
+            debug = debug,
+            open = logOpen,
+            onToggle = { logOpen = !logOpen },
+            onClear = onClearLog
+        )
     }
-    LazyColumn(
-        Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(vertical = 6.dp)
+}
+
+/**
+ * Receive log under the record list.  One line per body and per record, written
+ * before the app's merge/hide gates, so "the phone never saw the page" and
+ * "the phone saw it and merged it wrongly" look different.
+ */
+@Composable
+private fun DebugPanel(
+    debug: RailDebug.Snapshot,
+    open: Boolean,
+    onToggle: () -> Unit,
+    onClear: () -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    val clock = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+    val lastBody = if (debug.lastBodyMs == 0L) "--"
+        else clock.format(Date(debug.lastBodyMs))
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(Color(0xFFF2F5F9))
     ) {
-        items(visible, key = { it.id }) { r ->
-            RailCard(r, onJumpToMap, onDeleteRequest)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggle)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                if (open) "▾ 调试日志" else "▸ 调试日志",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFF37474F)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "收 ${debug.bodies} · 记录 ${debug.records} · 丢 ${debug.drops} · 最后 $lastBody",
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = if (debug.drops > 0) Color(0xFFC62828)
+                else Color(0xFF546E7A)
+            )
+            Spacer(Modifier.weight(1f))
+            if (open) {
+                TextButton(
+                    onClick = { clipboard.setText(AnnotatedString(RailDebug.dump())) },
+                    contentPadding = PaddingValues(horizontal = 6.dp)
+                ) { Text("复制", fontSize = 12.sp) }
+                TextButton(
+                    onClick = onClear,
+                    contentPadding = PaddingValues(horizontal = 6.dp)
+                ) { Text("清空", fontSize = 12.sp) }
+            }
+        }
+        if (open) {
+            val state = rememberLazyListState()
+            LaunchedEffect(debug.lines.size) {
+                if (debug.lines.isNotEmpty()) {
+                    state.scrollToItem(debug.lines.lastIndex)
+                }
+            }
+            if (debug.lines.isEmpty()) {
+                Text(
+                    "暂无数据。连接后这里会出现每一帧 0x0741/0x0744 和每条记录的判定结果。",
+                    fontSize = 11.sp,
+                    color = Color(0xFF78909C),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            } else {
+                LazyColumn(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(180.dp)
+                        .padding(horizontal = 8.dp)
+                ) {
+                    items(debug.lines) { line ->
+                        Text(
+                            line,
+                            fontSize = 10.sp,
+                            lineHeight = 13.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = when {
+                                line.contains(" SYS ") -> Color(0xFFC62828)
+                                line.contains(" ING ") -> Color(0xFF1B5E20)
+                                else -> Color(0xFF37474F)
+                            }
+                        )
+                    }
+                }
+            }
+            Text(
+                "地址统计：" + debug.addrs.joinToString("  ") { "${it.first}×${it.second}" },
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                color = Color(0xFF78909C),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+            )
         }
     }
 }
@@ -934,7 +1063,12 @@ private fun RailMapSub(
     val context = LocalContext.current
     val tracks = remember(records, version) {
         records.filter {
-            it.kind == RailRecord.Kind.LBJ && it.latitude != null && it.longitude != null
+            it.kind == RailRecord.Kind.LBJ &&
+                it.latitude != null && it.longitude != null &&
+                /* A detail page without a train number (no own short half and no
+                 * session borrow) cannot be labelled: drawing it would put an
+                 * anonymous dot on the map that no card can be matched to. */
+                it.displayTrain != "--"
         }.groupBy { it.displayTrain }.map { (no, list) ->
             RailMapView.TrainTrack(
                 no,
@@ -1073,6 +1207,59 @@ private fun SettingsSub(
                 "Type-C 直连 115200 · K 头线 38400（CH340 / CP210x / FTDI / PL2303）",
                 linkState, Transport.USB, onOpenUsb, onDisconnect
             )
+        }
+        item { SectionTitle("诊断") }
+        item {
+            val debug by RailDebug.state.collectAsState()
+            val clipboard = LocalClipboardManager.current
+            val ctx = LocalContext.current
+            val clock = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text(
+                        "收 ${debug.bodies} · 记录 ${debug.records} · 电台丢弃 ${debug.drops}",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (debug.drops > 0) Color(0xFFC62828)
+                        else Color(0xFF37474F)
+                    )
+                    Text(
+                        "最后收包 " + if (debug.lastBodyMs == 0L) "--"
+                        else clock.format(Date(debug.lastBodyMs)) +
+                            " · 日志保留最近 ${debug.lines.size} 行",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    if (debug.lastNote.isNotEmpty()) {
+                        Text(
+                            debug.lastNote,
+                            fontSize = 12.sp,
+                            color = Color(0xFFC62828),
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(RailDebug.dump()))
+                                Toast.makeText(
+                                    ctx, "日志已复制", Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        ) { Text("复制日志") }
+                        OutlinedButton(onClick = { RailDebug.clear() }) { Text("清空日志") }
+                    }
+                }
+            }
         }
         item { SectionTitle("显示") }
         item {

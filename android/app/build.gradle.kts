@@ -12,8 +12,8 @@ android {
         applicationId = "com.troilus.uvk10rail"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.0.3"
+        versionCode = 4
+        versionName = "0.0.4"
     }
 
     buildTypes {

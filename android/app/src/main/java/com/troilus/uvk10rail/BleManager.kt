@@ -33,6 +33,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import java.util.Locale
 
 /**
  * BLE transport for UV-K10 Pro railway pages. Service 0xFF12, write 0xFFF2,
@@ -207,7 +208,13 @@ class BleManager(private val appContext: Context) {
 
     private fun handleNotify(bytes: ByteArray) {
         for (f in parser.append(bytes)) {
-            _frames.tryEmit(f)
+            RailDebug.log(
+                "BLE",
+                "← 0x%04X %d B".format(Locale.US, f.cmd, f.body.size)
+            )
+            if (!_frames.tryEmit(f)) {
+                RailDebug.log("BLE", "帧缓冲已满，丢弃 0x%04X".format(Locale.US, f.cmd))
+            }
         }
     }
 
