@@ -16,33 +16,42 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Tile cache for the self-drawn slippy map.
  *
- * The map used to fetch every visible tile again each time the tab was opened:
- * the decoded bitmaps lived in the view, and the view is destroyed when the
- * record/map/settings branch leaves the composition.  This keeps two layers
- * outside the view:
+ * Two layers share the disk cache but not the workers or the bitmap cache:
  *
- *  - a bitmap LRU (1/8 of the heap), so a revisited area paints instantly;
- *  - the raw tile bytes on disk under app storage, capped at 512 MB by
- *    last-modified (no area-download UI, the cache just fills as you pan).
+ *  - BASE: Amap street tiles (256 px), 3 workers, bitmap LRU = 1/8 heap;
+ *  - OVERLAY: OpenRailwayMap tiles (512 px, ~1 MB decoded), 2 workers, its own
+ *    smaller LRU.
  *
- * Downloads run on three threads, one attempt per tile, and a failed tile is
- * retried only after a short backoff instead of on every frame.
+ * They used to share one 3-thread pool, so a slow rail tile queued ahead of a
+ * street tile and the whole map felt slow.  A failed request is also silent
+ * now: the old code called back with null during its retry backoff, and the
+ * overlay's unconditional invalidate turned that into a redraw loop.
  */
 object TileStore {
+
+    enum class Lane { BASE, OVERLAY }
 
     private const val DISK_CAP = 512L * 1024 * 1024
     private const val DISK_TARGET = 450L * 1024 * 1024
     private const val RETRY_MS = 5000L
     private const val TRIM_EVERY = 40
 
-    private val mem: LruCache<String, Bitmap> by lazy {
+    private val baseMem: LruCache<String, Bitmap> by lazy {
         val kb = (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt()
         object : LruCache<String, Bitmap>(kb.coerceIn(8 * 1024, 96 * 1024)) {
             override fun sizeOf(key: String, value: Bitmap) = value.byteCount / 1024
         }
     }
 
-    private val io = Executors.newFixedThreadPool(3)
+    private val overlayMem: LruCache<String, Bitmap> by lazy {
+        val kb = (Runtime.getRuntime().maxMemory() / 1024 / 16).toInt()
+        object : LruCache<String, Bitmap>(kb.coerceIn(8 * 1024, 40 * 1024)) {
+            override fun sizeOf(key: String, value: Bitmap) = value.byteCount / 1024
+        }
+    }
+
+    private val baseIo = Executors.newFixedThreadPool(3)
+    private val overlayIo = Executors.newFixedThreadPool(2)
     private val inflight = ConcurrentHashMap.newKeySet<String>()
     private val failedAt = ConcurrentHashMap<String, Long>()
     private val writes = AtomicInteger(0)
@@ -57,20 +66,39 @@ object TileStore {
             started = true
             val base = context.getExternalFilesDir(null) ?: context.filesDir
             dir = File(base, "tiles")
-            io.execute { trimDisk() }
+            baseIo.execute { trimDisk() }
         }
     }
 
-    /** Decoded tile already in memory (drawn without a round trip). */
-    fun get(key: String): Bitmap? = mem.get(key)
+    /**
+     * Decoded tile already in memory (drawn without a round trip).  The overlay
+     * lane keeps its own LRU so big ORM tiles cannot evict street tiles.
+     */
+    fun get(key: String, lane: Lane = Lane.BASE): Bitmap? =
+        if (lane == Lane.OVERLAY) overlayMem.get(key) else baseMem.get(key)
 
-    /** Load from disk or network; [onDone] runs on a worker thread. */
-    fun request(key: String, url: String, onDone: (String, Bitmap?) -> Unit) {
-        if (mem.get(key) != null) return
+    /**
+     * Load from disk or network; [onDone] runs on a worker thread and is only
+     * called when a bitmap was actually decoded.  A tile that is backing off
+     * after a failure is skipped silently (no callback), which is what stops
+     * the map from invalidating itself in a loop.
+     */
+    fun request(
+        key: String,
+        url: String,
+        lane: Lane = Lane.BASE,
+        onDone: (Bitmap?) -> Unit = {}
+    ) {
+        if (get(key, lane) != null) return
         if (!inflight.add(key)) return
+        val io = if (lane == Lane.OVERLAY) overlayIo else baseIo
         io.execute {
             var bmp: Bitmap? = null
             try {
+                val last = failedAt[key]
+                if (last != null && SystemClock.elapsedRealtime() - last < RETRY_MS) {
+                    return@execute
+                }
                 val file = dir?.let { File(it, key) }
                 if (file != null && file.isFile) {
                     bmp = try {
@@ -81,14 +109,7 @@ object TileStore {
                     if (bmp != null) file.setLastModified(System.currentTimeMillis())
                 }
                 if (bmp == null) {
-                    val last = failedAt[key]
-                    if (last != null &&
-                        SystemClock.elapsedRealtime() - last < RETRY_MS
-                    ) {
-                        onDone(key, null)
-                        return@execute
-                    }
-                    val bytes = fetch(url)
+                    val bytes = fetch(url, if (lane == Lane.OVERLAY) 4000 else 5000)
                     if (bytes == null) {
                         failedAt[key] = SystemClock.elapsedRealtime()
                     } else {
@@ -101,8 +122,11 @@ object TileStore {
                         if (bmp != null && file != null) save(file, bytes)
                     }
                 }
-                if (bmp != null) mem.put(key, bmp)
-                onDone(key, bmp)
+                if (bmp != null) {
+                    val mem = if (lane == Lane.OVERLAY) overlayMem else baseMem
+                    mem.put(key, bmp)
+                    onDone(bmp)
+                }
             } catch (e: Exception) {
                 Log.w("TileStore", "$key: ${e.message}")
             } finally {
@@ -122,10 +146,11 @@ object TileStore {
         return total
     }
 
-    /** Drop both layers (Settings). */
+    /** Drop both memory layers and the disk cache (Settings). */
     fun clear() {
-        mem.evictAll()
-        io.execute {
+        baseMem.evictAll()
+        overlayMem.evictAll()
+        overlayIo.execute {
             val d = dir ?: return@execute
             try {
                 d.walkBottomUp().forEach { if (it.isFile) it.delete() }
@@ -134,10 +159,10 @@ object TileStore {
         }
     }
 
-    private fun fetch(url: String): ByteArray? = try {
+    private fun fetch(url: String, timeoutMs: Int): ByteArray? = try {
         val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 5000
-        conn.readTimeout = 5000
+        conn.connectTimeout = timeoutMs
+        conn.readTimeout = timeoutMs
         conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android)")
         conn.inputStream.use { it.readBytes() }.also { conn.disconnect() }
     } catch (e: Exception) {
@@ -156,7 +181,7 @@ object TileStore {
                 tmp.delete()
             }
             if (writes.incrementAndGet() % TRIM_EVERY == 0) {
-                io.execute { trimDisk() }
+                baseIo.execute { trimDisk() }
             }
         } catch (_: Exception) {
         }

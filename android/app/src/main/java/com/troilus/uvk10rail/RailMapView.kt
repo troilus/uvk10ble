@@ -45,6 +45,8 @@ class RailMapView @JvmOverloads constructor(
     private var pendingUserCenter = false
     /** OpenRailwayMap overlay (Settings); translucent rail lines over Amap. */
     private var railOverlay = true
+    /** Any visible Amap tile still missing; overlay downloads wait for it. */
+    private var basePending = true
 
     /** Set from Compose when a located LBJ row is tapped. */
     var onTrainSelected: ((String) -> Unit)? = null
@@ -373,11 +375,13 @@ class RailMapView @JvmOverloads constructor(
         val x1 = floor(c.first + w / 2.0 / tilePx).toInt()
         val y0 = floor(c.second - h / 2.0 / tilePx).toInt()
         val y1 = floor(c.second + h / 2.0 / tilePx).toInt()
+        var missing = false
         for (ty in y0..y1) for (tx in x0..x1) {
             val key = "$z/$tx/$ty"
             val bmp = TileStore.get(key)
             if (bmp == null) {
-                TileStore.request(key, tileUrl(tx, ty, z)) { k, b -> tileLoaded(k, b) }
+                missing = true
+                TileStore.request(key, tileUrl(tx, ty, z)) { b -> tileLoaded(b) }
             }
             val left = ((tx - c.first) * tilePx + w / 2).toFloat()
             val top = ((ty - c.second) * tilePx + h / 2).toFloat()
@@ -389,6 +393,10 @@ class RailMapView @JvmOverloads constructor(
                 canvas.drawRect(left, top, right, bottom, labelBg)
             }
         }
+        /* "Street first, rail after": the overlay only starts downloading once
+         * every visible Amap tile is in memory.  Already-cached rail tiles are
+         * still drawn while the base is missing. */
+        basePending = missing
     }
 
     /**
@@ -402,7 +410,10 @@ class RailMapView @JvmOverloads constructor(
      */
     private fun drawRailOverlay(canvas: Canvas) {
         if (!railOverlay || width <= 0 || height <= 0) return
-        val z = floor(zoom).toInt().coerceIn(3, ORM_MAX_Z)
+        /* Below z10 the lines are a pixel wide and unreadable; skipping also
+         * avoids requesting dozens of tiles for one screen. */
+        if (zoom < ORM_MIN_ZOOM) return
+        val z = floor(zoom).toInt().coerceIn(ORM_MIN_ZOOM.toInt(), ORM_MAX_Z)
         val scale = 2.0.pow((zoom - z).toDouble()).toFloat()
         val tilePx = tile * scale
         val half = (tilePx / 2).toFloat()
@@ -429,13 +440,22 @@ class RailMapView @JvmOverloads constructor(
         val y0 = floor(tileY(latMax, nd)).toInt() - 1
         val y1 = floor(tileY(latMin, nd)).toInt() + 1
 
+        var issued = 0
         for (ty in maxOf(0, y0)..minOf(n - 1, y1)) {
             for (tx in x0..x1) {
                 val wx = ((tx % n) + n) % n
                 val key = "orm/$z/$wx/$ty"
-                val bmp = TileStore.get(key)
+                val bmp = TileStore.get(key, TileStore.Lane.OVERLAY)
                 if (bmp == null) {
-                    TileStore.request(key, ormUrl(wx, ty, z)) { _, _ -> postInvalidate() }
+                    /* Wait for the street map, then start at most a dozen rail
+                     * tiles per frame so the queue stays short.  Never call
+                     * back with null: that used to invalidate in a loop. */
+                    if (!basePending && issued < ORM_PER_FRAME) {
+                        issued++
+                        TileStore.request(
+                            key, ormUrl(wx, ty, z), TileStore.Lane.OVERLAY
+                        ) { b -> if (b != null) postInvalidate() }
+                    }
                     continue
                 }
                 val cx = (wx + 0.5) / nd * 360 - 180
@@ -547,7 +567,7 @@ class RailMapView @JvmOverloads constructor(
     }
 
     /** Called from a TileStore worker thread: repaint on the UI thread. */
-    private fun tileLoaded(key: String, bmp: Bitmap?) {
+    private fun tileLoaded(bmp: Bitmap?) {
         if (bmp != null) postInvalidate()
     }
 
@@ -558,6 +578,10 @@ class RailMapView @JvmOverloads constructor(
         const val MAX_TILE_Z = 18
         /** OpenRailwayMap still serves z=19, one level past the base map. */
         const val ORM_MAX_Z = 19
+        /** Below this zoom the rail lines are unreadable; skip the layer. */
+        const val ORM_MIN_ZOOM = 10f
+        /** Rail tiles started per frame, so the queue never floods. */
+        const val ORM_PER_FRAME = 12
         /** Display zoom may go past the tile level; the last real level is
          *  scaled up (overzoom) so pinch keeps working at street level. */
         const val MAX_ZOOM = 20f
