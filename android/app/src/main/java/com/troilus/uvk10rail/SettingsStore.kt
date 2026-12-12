@@ -19,7 +19,18 @@ class SettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_SHOW_RAW_ONLY, value).apply()
     }
 
+    /** OpenRailwayMap rail-infrastructure overlay on the self-drawn map. */
+    private val _railOverlay =
+        MutableStateFlow(prefs.getBoolean(KEY_RAIL_OVERLAY, true))
+    val railOverlay: StateFlow<Boolean> = _railOverlay
+
+    fun setRailOverlay(value: Boolean) {
+        _railOverlay.value = value
+        prefs.edit().putBoolean(KEY_RAIL_OVERLAY, value).apply()
+    }
+
     private companion object {
         const val KEY_SHOW_RAW_ONLY = "show_raw_only"
+        const val KEY_RAIL_OVERLAY = "rail_overlay"
     }
 }

@@ -43,6 +43,8 @@ class RailMapView @JvmOverloads constructor(
     private var userMoved = MapCameraState.userMoved
     private var centeredOnUser = MapCameraState.centeredOnUser
     private var pendingUserCenter = false
+    /** OpenRailwayMap overlay (Settings); translucent rail lines over Amap. */
+    private var railOverlay = true
 
     /** Set from Compose when a located LBJ row is tapped. */
     var onTrainSelected: ((String) -> Unit)? = null
@@ -85,6 +87,20 @@ class RailMapView @JvmOverloads constructor(
     }
     private val accuracyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(40, 21, 101, 192); style = Paint.Style.FILL
+    }
+    private val ormPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val attributionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(55, 71, 79); textSize = 22f
+    }
+    private val attributionBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(175, 255, 255, 255)
+    }
+
+    /** Turn the rail overlay on/off without re-creating the view. */
+    fun setRailOverlay(on: Boolean) {
+        if (railOverlay == on) return
+        railOverlay = on
+        invalidate()
     }
 
     data class Fix(val lat: Double, val lon: Double, val timeMs: Long)
@@ -219,6 +235,20 @@ class RailMapView @JvmOverloads constructor(
         return (lat + dLat) to (lon + dLon)
     }
 
+    /** Inverse of wgs2gcj by fixed-point iteration (2-3 passes converge to
+     *  well under a metre, which is all the overlay needs). */
+    private fun gcj2wgs(lat: Double, lon: Double): Pair<Double, Double> {
+        if (outOfChina(lon, lat)) return lat to lon
+        var wLat = lat
+        var wLon = lon
+        repeat(3) {
+            val (gLat, gLon) = wgs2gcj(wLat, wLon)
+            wLat += lat - gLat
+            wLon += lon - gLon
+        }
+        return wLat to wLon
+    }
+
     private fun tileXY(lat: Double, lon: Double, z: Int): Pair<Double, Double> {
         val n = 2.0.pow(z.toDouble())
         val c = lat.coerceIn(-85.0, 85.0)
@@ -324,6 +354,7 @@ class RailMapView @JvmOverloads constructor(
         super.onDraw(canvas)
         canvas.drawColor(Color.rgb(234, 242, 251))
         drawTiles(canvas)
+        drawRailOverlay(canvas)
         drawUser(canvas)
         drawTracks(canvas)
     }
@@ -358,6 +389,97 @@ class RailMapView @JvmOverloads constructor(
                 canvas.drawRect(left, top, right, bottom, labelBg)
             }
         }
+    }
+
+    /**
+     * OpenRailwayMap overlay: transparent 512 px tiles with rail lines/signals.
+     *
+     * OSM data is WGS-84 while the Amap base map is GCJ-02, so the tile grid
+     * does not line up: in China the same x/y is shifted by roughly 500 m.  Each
+     * tile is therefore placed by its own centre converted to GCJ, which keeps
+     * the lines on the tracks at every zoom (the offset changes by only a few
+     * metres across one tile).
+     */
+    private fun drawRailOverlay(canvas: Canvas) {
+        if (!railOverlay || width <= 0 || height <= 0) return
+        val z = floor(zoom).toInt().coerceIn(3, ORM_MAX_Z)
+        val scale = 2.0.pow((zoom - z).toDouble()).toFloat()
+        val tilePx = tile * scale
+        val half = (tilePx / 2).toFloat()
+        val n = 1 shl z
+        val nd = n.toDouble()
+        val c = tileXY(centerLat, centerLon, z)
+        val halfW = width / 2.0 / tilePx
+        val halfH = height / 2.0 / tilePx
+
+        fun toWgs(tx: Double, ty: Double): Pair<Double, Double> {
+            val lon = tx / nd * 360 - 180
+            val lat = atan(sinh(PI * (1 - 2 * ty / nd))) * 180 / PI
+            return gcj2wgs(lat, lon)
+        }
+
+        val nw = toWgs(c.first - halfW, c.second - halfH)
+        val se = toWgs(c.first + halfW, c.second + halfH)
+        val latMax = maxOf(nw.first, se.first)
+        val latMin = minOf(nw.first, se.first)
+        val lonMin = minOf(nw.second, se.second)
+        val lonMax = maxOf(nw.second, se.second)
+        val x0 = floor((lonMin + 180) / 360 * nd).toInt() - 1
+        val x1 = floor((lonMax + 180) / 360 * nd).toInt() + 1
+        val y0 = floor(tileY(latMax, nd)).toInt() - 1
+        val y1 = floor(tileY(latMin, nd)).toInt() + 1
+
+        for (ty in maxOf(0, y0)..minOf(n - 1, y1)) {
+            for (tx in x0..x1) {
+                val wx = ((tx % n) + n) % n
+                val key = "orm/$z/$wx/$ty"
+                val bmp = TileStore.get(key)
+                if (bmp == null) {
+                    TileStore.request(key, ormUrl(wx, ty, z)) { _, _ -> postInvalidate() }
+                    continue
+                }
+                val cx = (wx + 0.5) / nd * 360 - 180
+                val cy = atan(sinh(PI * (1 - 2 * (ty + 0.5) / nd))) * 180 / PI
+                val (ga, go) = wgs2gcj(cy, cx)
+                val pc = tileXY(ga, go, z)
+                val sx = ((pc.first - c.first) * tilePx + width / 2.0).toFloat()
+                val sy = ((pc.second - c.second) * tilePx + height / 2.0).toFloat()
+                canvas.drawBitmap(
+                    bmp, null,
+                    RectF(sx - half, sy - half, sx + half, sy + half),
+                    ormPaint
+                )
+            }
+        }
+        drawAttribution(canvas)
+    }
+
+    private fun tileY(lat: Double, nd: Double): Double {
+        val c = lat.coerceIn(-85.0, 85.0)
+        val s = sin(c * PI / 180)
+        return (0.5 - ln((1 + s) / (1 - s)) / (4 * PI)) * nd
+    }
+
+    private fun ormUrl(x: Int, y: Int, z: Int): String =
+        "https://tiles.openrailwaymap.org/standard/$z/$x/$y.png"
+
+    /** ODbL / CC-BY-SA attribution for the overlay; required while it is on. */
+    private fun drawAttribution(canvas: Canvas) {
+        val text = "© OpenRailwayMap · © OpenStreetMap"
+        val tw = attributionPaint.measureText(text)
+        val fm = attributionPaint.fontMetrics
+        val left = 12f
+        val baseline = height - 14f
+        canvas.drawRoundRect(
+            RectF(
+                left - 6f,
+                baseline + fm.ascent - 3f,
+                left + tw + 6f,
+                baseline + fm.descent + 3f
+            ),
+            7f, 7f, attributionBg
+        )
+        canvas.drawText(text, left, baseline, attributionPaint)
     }
 
     private fun drawUser(canvas: Canvas) {
@@ -434,6 +556,8 @@ class RailMapView @JvmOverloads constructor(
         const val EE = 0.00669342162296594323
         /** Deepest tile level wprd actually serves (z=18 = ~0.6 m/px). */
         const val MAX_TILE_Z = 18
+        /** OpenRailwayMap still serves z=19, one level past the base map. */
+        const val ORM_MAX_Z = 19
         /** Display zoom may go past the tile level; the last real level is
          *  scaled up (overzoom) so pinch keeps working at street level. */
         const val MAX_ZOOM = 20f

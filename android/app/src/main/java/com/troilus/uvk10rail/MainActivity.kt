@@ -239,12 +239,14 @@ class MainActivity : ComponentActivity() {
             LbjTheme {
                 val link by linkState.collectAsState()
                 val showRawOnly by settings.showRawOnly.collectAsState()
+                val railOverlay by settings.railOverlay.collectAsState()
                 val fix by location.fix.collectAsState()
 
                 RailScreen(
                     repo = repo,
                     linkState = link,
                     showRawOnly = showRawOnly,
+                    railOverlay = railOverlay,
                     bleDevices = scannedDevices.toList(),
                     usbDevices = usbDevices.toList(),
                     showBleDialog = showBleDialog.value,
@@ -265,6 +267,7 @@ class MainActivity : ComponentActivity() {
                     onConnectUsb = ::connectUsb,
                     onDisconnect = ::disconnectActive,
                     onToggleRawOnly = { settings.setShowRawOnly(it) },
+                    onToggleRailOverlay = { settings.setRailOverlay(it) },
                     onClear = { repo.clear() },
                     onDeleteRequest = { pendingDelete.value = it },
                     onDeleteConfirm = {
@@ -528,6 +531,7 @@ private fun RailScreen(
     repo: RailRepository,
     linkState: LinkState,
     showRawOnly: Boolean,
+    railOverlay: Boolean,
     bleDevices: List<Pair<String, BluetoothDevice>>,
     usbDevices: List<UsbDevice>,
     showBleDialog: Boolean,
@@ -542,6 +546,7 @@ private fun RailScreen(
     onConnectUsb: (UsbDevice) -> Unit,
     onDisconnect: () -> Unit,
     onToggleRawOnly: (Boolean) -> Unit,
+    onToggleRailOverlay: (Boolean) -> Unit,
     onClear: () -> Unit,
     onDeleteRequest: (RailRecord) -> Unit,
     onDeleteConfirm: () -> Unit,
@@ -708,15 +713,18 @@ private fun RailScreen(
                     version = version,
                     centerRequest = mapCenter,
                     userFix = userFix,
+                    railOverlay = railOverlay,
                     onRequestLocation = onRequestLocation
                 )
                 else -> SettingsSub(
                     linkState = linkState,
                     showRawOnly = showRawOnly,
+                    railOverlay = railOverlay,
                     onOpenBle = onOpenBle,
                     onOpenUsb = onOpenUsb,
                     onDisconnect = onDisconnect,
                     onToggleRawOnly = onToggleRawOnly,
+                    onToggleRailOverlay = onToggleRailOverlay,
                     onClear = onClear
                 )
             }
@@ -1199,6 +1207,7 @@ private fun RailMapSub(
     version: Int,
     centerRequest: MapCenter?,
     userFix: LocationTracker.Fix?,
+    railOverlay: Boolean,
     onRequestLocation: () -> Unit
 ) {
     var selectedTrain by remember { mutableStateOf(MapCameraState.selectedTrain) }
@@ -1234,6 +1243,7 @@ private fun RailMapSub(
                 modifier = Modifier.fillMaxSize()
             ) { view ->
                 view.setTracks(tracks)
+                view.setRailOverlay(railOverlay)
                 view.onTrainSelected = {
                     selectedTrain = it
                     MapCameraState.selectedTrain = it
@@ -1298,10 +1308,12 @@ private fun RailMapSub(
 private fun SettingsSub(
     linkState: LinkState,
     showRawOnly: Boolean,
+    railOverlay: Boolean,
     onOpenBle: () -> Unit,
     onOpenUsb: () -> Unit,
     onDisconnect: () -> Unit,
     onToggleRawOnly: (Boolean) -> Unit,
+    onToggleRailOverlay: (Boolean) -> Unit,
     onClear: () -> Unit
 ) {
     var confirmClear by remember { mutableStateOf(false) }
@@ -1422,6 +1434,33 @@ private fun SettingsSub(
         }
         item { SectionTitle("地图") }
         item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("叠加铁路线路", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "OpenRailwayMap 轨道/信号图层，叠在高德底图上",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                        Text(
+                            "数据 © OpenStreetMap 贡献者 · 样式 © OpenRailwayMap",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                    }
+                    Switch(checked = railOverlay, onCheckedChange = onToggleRailOverlay)
+                }
+            }
+        }
+        item {
             var cacheBytes by remember { mutableStateOf(-1L) }
             var confirmWipe by remember { mutableStateOf(false) }
             val ctx = LocalContext.current
@@ -1514,7 +1553,7 @@ private fun SettingsSub(
                     Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("LBJ固件伴侣 0.0.6", fontWeight = FontWeight.SemiBold)
+                    Text("LBJ固件伴侣 0.0.7", fontWeight = FontWeight.SemiBold)
                     Text(
                         "K1 / K5 V3 可走 USB Type-C 直连或 K 头写频线；K10 Pro 可走蓝牙或 USB。",
                         fontSize = 12.sp,
