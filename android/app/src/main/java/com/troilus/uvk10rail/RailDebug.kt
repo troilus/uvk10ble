@@ -24,12 +24,15 @@ object RailDebug {
 
     data class Snapshot(
         val lines: List<String>,
-        val bodies: Int,
+        val bodies: Int,        // bodies that carried at least one record
         val records: Int,
         val drops: Int,
         val lastBodyMs: Long,
         val addrs: List<Pair<Long, Int>>,
-        val lastNote: String
+        val lastNote: String,
+        val pushes: Int = 0,
+        val polls: Int = 0,
+        val emptyBodies: Int = 0
     )
 
     private val fmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
@@ -39,6 +42,9 @@ object RailDebug {
     private var bodies = 0
     private var records = 0
     private var drops = 0
+    private var pushes = 0
+    private var polls = 0
+    private var emptyBodies = 0
     private var lastBodyMs = 0L
     private var lastNote = ""
 
@@ -63,16 +69,31 @@ object RailDebug {
         log("SYS", text)
     }
 
-    /** Summary of one 0x0741/0x0744 body, before the app's own gates. */
+    /** Summary of one 0x0741/0x0744 body, before the app's own gates.
+     *
+     * Since firmware v5.6.19 a decoded page can arrive unsolicited (push)
+     * while the 200 ms poll keeps returning empty bodies.  Empty polls are
+     * counted but not printed: at 5 Hz they would flush the ring in 80 s and
+     * hide the pages we are looking for. */
     @Synchronized
-    fun onBody(transport: String, cmd: Int, body: BleProtocol.RailBody) {
-        bodies++
+    fun onBody(
+        transport: String,
+        cmd: Int,
+        body: BleProtocol.RailBody,
+        push: Boolean = false
+    ) {
+        if (push) pushes++ else polls++
         drops += body.drops
+        if (body.records.isEmpty()) {
+            emptyBodies++
+            if (body.drops == 0) return
+        }
+        bodies++
         lastBodyMs = System.currentTimeMillis()
 
-        val head = "← %04X len=%d drops=%d mode=%d rssi=%d recs=%d".format(
-            Locale.US, cmd, body.len, body.drops, body.mode, body.rssi,
-            body.records.size
+        val head = "%s ← %04X len=%d drops=%d mode=%d rssi=%d recs=%d".format(
+            Locale.US, if (push) "PUSH" else "POLL", cmd,
+            body.len, body.drops, body.mode, body.rssi, body.records.size
         )
         val detail = StringBuilder(head)
         for (r in body.records) {
@@ -103,6 +124,9 @@ object RailDebug {
         bodies = 0
         records = 0
         drops = 0
+        pushes = 0
+        polls = 0
+        emptyBodies = 0
         lastBodyMs = 0L
         lastNote = ""
         publish()
@@ -115,6 +139,9 @@ object RailDebug {
         sb.append("LBJ 调试日志 ").append(fmt.format(Date())).append('\n')
         sb.append("收包 ").append(bodies)
             .append(" · 记录 ").append(records)
+            .append(" · 推送 ").append(pushes)
+            .append(" · 轮询 ").append(polls)
+            .append(" · 空轮询 ").append(emptyBodies)
             .append(" · 电台丢弃 ").append(drops).append('\n')
         sb.append("地址统计: ").append(
             addrs.entries.sortedByDescending { it.value }
@@ -135,7 +162,10 @@ object RailDebug {
             addrs = addrs.entries.sortedByDescending { it.value }
                 .take(MAX_ADDRS)
                 .map { it.key to it.value },
-            lastNote = lastNote
+            lastNote = lastNote,
+            pushes = pushes,
+            polls = polls,
+            emptyBodies = emptyBodies
         )
     }
 }

@@ -274,14 +274,22 @@ class MainActivity : ComponentActivity() {
                 ) {
                     repo.ingest(
                         BleProtocol.parseRailBody(f.body),
-                        transport = "BLE",
-                        cmd = f.cmd
+                        transport = if (f.cmd == BleProtocol.IND_RAIL_PUSH) "BLE推" else "BLE轮",
+                        cmd = f.cmd,
+                        push = f.cmd == BleProtocol.IND_RAIL_PUSH
                     )
                 }
             }
         }
         lifecycleScope.launch {
-            usb.bodies.collect { repo.ingest(it, transport = "USB", cmd = 0x0741) }
+            usb.bodies.collect {
+                repo.ingest(
+                    it.body,
+                    transport = if (it.push) "USB推" else "USB轮",
+                    cmd = 0x0741,
+                    push = it.push
+                )
+            }
         }
         lifecycleScope.launch {
             ble.state.collect { s ->
@@ -778,7 +786,7 @@ private fun DebugPanel(
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                "收 ${debug.bodies} · 记录 ${debug.records} · 丢 ${debug.drops} · 最后 $lastBody",
+                "收 ${debug.bodies}(推${debug.pushes}/轮${debug.polls}) · 丢 ${debug.drops} · 最后 $lastBody",
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 color = if (debug.drops > 0) Color(0xFFC62828)
@@ -1222,7 +1230,7 @@ private fun SettingsSub(
             ) {
                 Column(Modifier.padding(14.dp)) {
                     Text(
-                        "收 ${debug.bodies} · 记录 ${debug.records} · 电台丢弃 ${debug.drops}",
+                        "收 ${debug.bodies} · 记录 ${debug.records} · 推送 ${debug.pushes} · 轮询 ${debug.polls}",
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 13.sp,
                         fontFamily = FontFamily.Monospace,
@@ -1230,11 +1238,12 @@ private fun SettingsSub(
                         else Color(0xFF37474F)
                     )
                     Text(
-                        "最后收包 " + if (debug.lastBodyMs == 0L) "--"
-                        else clock.format(Date(debug.lastBodyMs)) +
-                            " · 日志保留最近 ${debug.lines.size} 行",
+                        "空轮询 ${debug.emptyBodies} · 电台丢弃 ${debug.drops} · 最后数据 " +
+                            if (debug.lastBodyMs == 0L) "--"
+                            else clock.format(Date(debug.lastBodyMs)),
                         fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.outline,
+                        color = if (debug.drops > 0) Color(0xFFC62828)
+                        else MaterialTheme.colorScheme.outline,
                         modifier = Modifier.padding(top = 4.dp)
                     )
                     if (debug.lastNote.isNotEmpty()) {

@@ -69,16 +69,22 @@ class UsbRailLink(private val context: Context) {
 
     @Volatile private var deviceLabel = "USB"
     @Volatile private var firmwareVersion = ""
-    @Volatile private var lastReplyMs = 0L
+    /** Last frame of any kind (0x0515 / 0x0741 poll reply or push). */
+    @Volatile private var lastFrameMs = 0L
+    /** One poll is in flight; the next 0x0741 answers it, later ones are pushes. */
+    @Volatile private var awaitingPoll = false
 
     private val _state = MutableStateFlow<UsbState>(UsbState.Disconnected)
     val state: StateFlow<UsbState> = _state
 
-    private val _bodies = MutableSharedFlow<BleProtocol.RailBody>(
+    /** One 0x0741 body plus whether it arrived unsolicited (v5.6.19 push). */
+    data class UsbBody(val body: BleProtocol.RailBody, val push: Boolean)
+
+    private val _bodies = MutableSharedFlow<UsbBody>(
         extraBufferCapacity = 32,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
-    val bodies: SharedFlow<BleProtocol.RailBody> = _bodies
+    val bodies: SharedFlow<UsbBody> = _bodies
 
     sealed class UsbState {
         object Disconnected : UsbState()
@@ -195,7 +201,8 @@ class UsbRailLink(private val context: Context) {
             RailDebug.note("USB 打开 ${deviceName(device)} · ${tag(device)}")
             val sessionPipe = openPipe(device)
             pipe = sessionPipe
-            lastReplyMs = 0L
+            lastFrameMs = System.currentTimeMillis()
+            awaitingPoll = false
             RailDebug.note("USB 串口已打开，开始握手")
 
             val connected = CompletableDeferred<Unit>()
@@ -207,22 +214,28 @@ class UsbRailLink(private val context: Context) {
                     val now = System.currentTimeMillis()
                     /* The web TNC re-handshakes instead of trusting a link that
                      * went quiet: the radio's command reader drops the session
-                     * after a while and then never answers another poll. */
-                    if (now - lastReplyMs > 2000 && now - lastHandshake > 3000) {
+                     * after a while and then never answers another poll.  Any
+                     * frame counts - a push cannot outlive the poll lease by
+                     * more than 2 s, so it is proof of life too. */
+                    if (now - lastFrameMs > 2000 && now - lastHandshake > 3000) {
                         parser.reset()
                         write(sessionPipe, UvVcpProtocol.makeDevInfo())
                         lastHandshake = now
                         RailDebug.log("USB", "→ 0x0514 重新握手（2 s 无回包）")
                     }
-                    val before = lastReplyMs
+                    val before = lastFrameMs
                     val cycleStart = System.currentTimeMillis()
+                    /* Arm the frame tag before writing: a push that lands first
+                     * then looks like a poll reply once, which only mislabels
+                     * one log line and never loses data. */
+                    awaitingPoll = true
                     write(sessionPipe, UvVcpProtocol.makeMonitorPoll())
                     /* One outstanding poll at a time: the reply path drops a
                      * frame when the IN endpoint is still busy, and a blind
                      * 200 ms stream loses whole pages on this radio. */
                     val deadline = cycleStart + 150
                     while (isActive && System.currentTimeMillis() < deadline &&
-                        lastReplyMs == before) {
+                        lastFrameMs == before) {
                         delay(10)
                     }
                     /* Same 5 Hz cadence as the web TNC; the reply arrives in a
@@ -315,7 +328,7 @@ class UsbRailLink(private val context: Context) {
             )
         }
         return SerialPipe(conn, port).also {
-            RailDebug.log("USB", "K 头串口已打开 38400 8N1")
+            RailDebug.log("USB", "K 头串口已打开 38400 8N1（无 DTR 租约，仅轮询）")
         }
     }
 
@@ -387,7 +400,7 @@ class UsbRailLink(private val context: Context) {
     }
 
     private fun handle(frame: UvVcpProtocol.Frame, connected: CompletableDeferred<Unit>) {
-        lastReplyMs = System.currentTimeMillis()
+        lastFrameMs = System.currentTimeMillis()
         when (frame.cmd) {
             UvVcpProtocol.REP_DEV_INFO -> {
                 firmwareVersion = UvVcpProtocol.versionOf(frame.body)
@@ -398,8 +411,19 @@ class UsbRailLink(private val context: Context) {
                 markConnected(connected)
             }
             UvVcpProtocol.REP_MONITOR -> {
+                /* v5.6.19: the radio also pushes one record as an unsolicited
+                 * 0x0741 from its 10 ms tick, as long as our poll keeps the 2 s
+                 * lease alive.  The body format is identical, so only the tag
+                 * differs: a frame that answers an outstanding poll is a poll
+                 * reply, everything else is a push. */
+                val push = !awaitingPoll
+                if (!push) {
+                    awaitingPoll = false
+                }
                 markConnected(connected)
-                _bodies.tryEmit(BleProtocol.parseRailBody(frame.body))
+                _bodies.tryEmit(
+                    UsbBody(BleProtocol.parseRailBody(frame.body), push)
+                )
             }
             else -> RailDebug.log("USB", "← 未处理命令 0x%04X ${frame.body.size}B".format(frame.cmd))
         }

@@ -63,8 +63,13 @@ class RailRepository(private val context: Context) {
         return false
     }
 
-    fun ingest(body: BleProtocol.RailBody, transport: String = "", cmd: Int = 0x0741) {
-        RailDebug.onBody(transport, cmd, body)
+    fun ingest(
+        body: BleProtocol.RailBody,
+        transport: String = "",
+        cmd: Int = 0x0741,
+        push: Boolean = false
+    ) {
+        RailDebug.onBody(transport, cmd, body, push)
         var changed = false
         for (raw in body.records) {
             if (raw.type == 1 && raw.addr == 1234008u) {
