@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Train
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material3.AlertDialog
@@ -177,6 +178,8 @@ class MainActivity : ComponentActivity() {
     private val showBleDialog = mutableStateOf(false)
     private val showUsbDialog = mutableStateOf(false)
     private val pendingDelete = mutableStateOf<RailRecord?>(null)
+    /** Card whose long-press menu is open. */
+    private val pendingAction = mutableStateOf<RailRecord?>(null)
 
     private val linkState = MutableStateFlow<LinkState>(LinkState.Disconnected)
     private val activeTransport = MutableStateFlow<Transport?>(null)
@@ -292,6 +295,7 @@ class MainActivity : ComponentActivity() {
                     showBleDialog = showBleDialog.value,
                     showUsbDialog = showUsbDialog.value,
                     pendingDelete = pendingDelete.value,
+                    pendingAction = pendingAction.value,
                     userFix = fix,
                     onOpenBle = ::openBleDialog,
                     onOpenUsb = {
@@ -314,6 +318,9 @@ class MainActivity : ComponentActivity() {
                     onLabelSize = { settings.setMapLabelSizeSp(it) },
                     onTextScale = { settings.setMapTextScale(it) },
                     onClear = { repo.clear() },
+                    onCardLongPress = { pendingAction.value = it },
+                    onToggleFavorite = { repo.toggleFavorite(it.id) },
+                    onDismissAction = { pendingAction.value = null },
                     onDeleteRequest = { pendingDelete.value = it },
                     onDeleteConfirm = {
                         pendingDelete.value?.let { repo.delete(it.id) }
@@ -602,6 +609,7 @@ private fun RailScreen(
     showBleDialog: Boolean,
     showUsbDialog: Boolean,
     pendingDelete: RailRecord?,
+    pendingAction: RailRecord?,
     userFix: LocationTracker.Fix?,
     onOpenBle: () -> Unit,
     onOpenUsb: () -> Unit,
@@ -618,6 +626,9 @@ private fun RailScreen(
     onLabelSize: (Float) -> Unit,
     onTextScale: (Float) -> Unit,
     onClear: () -> Unit,
+    onCardLongPress: (RailRecord) -> Unit,
+    onToggleFavorite: (RailRecord) -> Unit,
+    onDismissAction: () -> Unit,
     onDeleteRequest: (RailRecord) -> Unit,
     onDeleteConfirm: () -> Unit,
     onDeleteCancel: () -> Unit,
@@ -631,6 +642,9 @@ private fun RailScreen(
     val debug by RailDebug.state.collectAsState()
     var mapCenter by remember { mutableStateOf<MapCenter?>(null) }
     var centerSeq by remember { mutableIntStateOf(0) }
+    /* Hoisted out of RailListSub: switching tabs disposes the list, and a
+     * local counter made the last card flash again on every return. */
+    var flashedSeq by remember { mutableIntStateOf(0) }
 
     /* System notifications: the repository emits cards that just became fully
      * decoded; the notifier decides "new train only" vs "every report". */
@@ -705,6 +719,38 @@ private fun RailScreen(
         )
     }
 
+    val action = pendingAction
+    if (action != null) {
+        AlertDialog(
+            onDismissRequest = onDismissAction,
+            title = { Text("卡片操作") },
+            text = {
+                Text(
+                    "${action.displayTrain} · " +
+                        timeFormat.format(Date(action.timeMs)) +
+                        (if (action.favorite) "\n已收藏" else "")
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onToggleFavorite(action)
+                    onDismissAction()
+                }) {
+                    Text(if (action.favorite) "取消收藏" else "收藏")
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        onDismissAction()
+                        onDeleteRequest(action)
+                    }) { Text("删除", color = Color(0xFFC62828)) }
+                    TextButton(onClick = onDismissAction) { Text("取消") }
+                }
+            }
+        )
+    }
+
     val deleting = pendingDelete
     if (deleting != null) {
         AlertDialog(
@@ -759,6 +805,8 @@ private fun RailScreen(
                     version = version,
                     showRawOnly = showRawOnly,
                     lastAdded = lastAdded,
+                    flashedSeq = flashedSeq,
+                    onFlashed = { flashedSeq = it },
                     userFix = userFix,
                     debugOpen = showDebug,
                     debug = debug,
@@ -786,7 +834,7 @@ private fun RailScreen(
                             tab = 1
                         }
                     },
-                    onDeleteRequest = onDeleteRequest
+                    onCardLongPress = onCardLongPress
                 )
                 1 -> RailMapSub(
                     records = records,
@@ -848,19 +896,21 @@ private fun RailListSub(
     version: Int,
     showRawOnly: Boolean,
     lastAdded: Int,
+    flashedSeq: Int,
+    onFlashed: (Int) -> Unit,
     userFix: LocationTracker.Fix?,
     debugOpen: Boolean,
     debug: RailDebug.Snapshot,
     onClearLog: () -> Unit,
     onJumpToMap: (RailRecord) -> Unit,
-    onDeleteRequest: (RailRecord) -> Unit
+    onCardLongPress: (RailRecord) -> Unit
 ) {
     var logOpen by remember(debugOpen) { mutableStateOf(debugOpen) }
     /* version is a key too: a merge replaces the record instance, but keying
      * on it makes the list recompute even if some future path mutates in
      * place again. */
     val visible = remember(records, version, showRawOnly) {
-        if (showRawOnly) records else records.filter { it.quality != 2 }
+        if (showRawOnly) records else records.filter { !it.isRawOnly }
     }
     val listState = rememberLazyListState()
     /* Two flashes on the card that just appeared.  A page that merges into an
@@ -869,7 +919,6 @@ private fun RailListSub(
      * the animation every time a merge lands and leave the card highlighted. */
     val latestVisible = rememberUpdatedState(visible)
     var flashing by remember { mutableStateOf(0) }
-    var flashedSeq by remember { mutableStateOf(0) }
     var flashOn by remember { mutableStateOf(false) }
     LaunchedEffect(lastAdded) {
         if (lastAdded <= 0 || lastAdded == flashedSeq) return@LaunchedEffect
@@ -882,7 +931,7 @@ private fun RailListSub(
             delay(60)
         }
         if (idx < 0) return@LaunchedEffect
-        flashedSeq = lastAdded
+        onFlashed(lastAdded)
         listState.animateScrollToItem(idx)
         flashing = lastAdded
         repeat(2) {
@@ -924,7 +973,7 @@ private fun RailListSub(
                 ) {
                     items(visible, key = { it.id }) { r ->
                         RailCard(
-                            r, onJumpToMap, onDeleteRequest, userFix,
+                            r, onJumpToMap, onCardLongPress, userFix,
                             flash = flashOn && r.seq == flashing
                         )
                     }
@@ -1051,7 +1100,7 @@ private fun DebugPanel(
 private fun RailCard(
     rec: RailRecord,
     onJumpToMap: (RailRecord) -> Unit,
-    onDeleteRequest: (RailRecord) -> Unit,
+    onCardLongPress: (RailRecord) -> Unit,
     userFix: LocationTracker.Fix? = null,
     flash: Boolean = false
 ) {
@@ -1076,7 +1125,7 @@ private fun RailCard(
             .fillMaxWidth()
             .combinedClickable(
                 onClick = { if (located) onJumpToMap(rec) },
-                onLongClick = { onDeleteRequest(rec) }
+                onLongClick = { onCardLongPress(rec) }
             ),
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = fill),
@@ -1107,10 +1156,19 @@ private fun RailCard(
                         color = Color(0xFF90A4AE)
                     )
                 }
-                if (rec.quality == 1) {
-                    Badge("低质量")
-                } else if (rec.quality == 2) {
+                if (rec.favorite) {
+                    Spacer(Modifier.width(5.dp))
+                    Icon(
+                        Icons.Filled.Star,
+                        contentDescription = "已收藏",
+                        tint = Color(0xFFF9A825),
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+                if (rec.isRawOnly) {
                     Badge("仅原始")
+                } else if (rec.quality == 1) {
+                    Badge("低质量")
                 }
                 Spacer(Modifier.weight(1f))
                 Text(
@@ -1420,7 +1478,7 @@ private fun SettingsSub(
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("清空记录") },
-            text = { Text("确定清空全部列车预警/车次号校核记录？") },
+            text = { Text("确定清空全部记录？收藏的卡片会保留。") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmClear = false
@@ -1822,10 +1880,18 @@ private fun SettingsSub(
             }
         }
         item {
-            OutlinedButton(
-                onClick = { confirmClear = true },
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("清空全部记录") }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                OutlinedButton(
+                    onClick = { confirmClear = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("清空全部记录") }
+                Text(
+                    "收藏的卡片不会被清空",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.padding(start = 4.dp)
+                )
+            }
         }
         item { SectionTitle("关于") }
         item {

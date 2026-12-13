@@ -40,6 +40,8 @@ data class RailRecord(
     var hits: Int = 1,
     /** 0 = report-grade, 1 = low quality, 2 = raw-only (app-side gate). */
     var quality: Int = 0,
+    /** Pinned from the long-press menu; survives 清空全部记录. */
+    var favorite: Boolean = false,
 
     /* Short half borrowed from the previous short page.  A detail block has no
      * train number, and the radio's own screen fills the three short rows from
@@ -149,6 +151,17 @@ data class RailRecord(
     /** Speed/km as shown on the card: own short half, else the borrowed one. */
     val shownSpeed: String get() = if (speed != "-") speed else sessSpeed
     val shownKm: String get() = if (km != "-") km else sessKm
+
+    /** A page with no train number cannot be identified, even when one half
+     *  decoded; it is treated as raw-only and hidden by default. */
+    val hasTrainInfo: Boolean
+        get() = when (kind) {
+            Kind.LBJ -> trainKey.isNotEmpty() || sessTrainKey.isNotEmpty()
+            Kind.TDCS -> trainNumber > 0
+        }
+
+    /** Raw-only for display/filtering: the parser gate or a missing number. */
+    val isRawOnly: Boolean get() = quality == 2 || !hasTrainInfo
 
     /**
      * True only when the page decoded completely: no '?' cells, both halves of

@@ -556,11 +556,11 @@ class RailMapView @JvmOverloads constructor(
             val mpp = 156543.03392 * cos(la * PI / 180.0) /
                     (2.0.pow(z.toDouble()) * scale.toDouble() * density * baseScale)
             val r = (userAccuracy.toDouble() / mpp).toFloat()
-                .coerceIn(6f * density, 3000f)
+                .coerceIn(8f * density, 3000f)
             canvas.drawCircle(x, y, r, accuracyPaint)
         }
-        canvas.drawCircle(x, y, 4.5f * density, userHalo)
-        canvas.drawCircle(x, y, 3f * density, userPaint)
+        canvas.drawCircle(x, y, 7f * density, userHalo)
+        canvas.drawCircle(x, y, 5f * density, userPaint)
     }
 
     /** Projection takes GCJ-02 coordinates (the tile space). */

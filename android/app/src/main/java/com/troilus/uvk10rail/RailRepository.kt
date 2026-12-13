@@ -131,7 +131,12 @@ class RailRepository(private val context: Context) {
         }
         if (changed) {
             if (_records.value.size > 300) {
-                _records.value = _records.value.take(300).toMutableList()
+                /* Keep every favorite and the newest 300 ordinary cards; a
+                 * pinned card must not be pushed out by new traffic. */
+                var plain = 0
+                _records.value = _records.value.filter { r ->
+                    r.favorite || plain++ < 300
+                }.toMutableList()
             }
             _version.value = _version.value + 1
             scheduleSave()
@@ -240,7 +245,7 @@ class RailRepository(private val context: Context) {
             _records.value = list
             _lastAdded.value = rec.seq
             return Upsert("新卡 #${rec.seq} ${rec.displayTrain}" +
-                (if (rec.quality == 2) "（仅原始码）" else ""), rec)
+                (if (rec.isRawOnly) "（仅原始码）" else ""), rec)
         }
 
         /* Merge into a copy, never in place.  A RailRecord is a mutable data
@@ -327,14 +332,26 @@ class RailRepository(private val context: Context) {
     }
 
     fun clear() {
-        _records.value = mutableListOf()
+        /* 清空全部记录 keeps pinned cards: they were kept on purpose. */
+        _records.value = _records.value.filter { it.favorite }.toMutableList()
         _version.value = _version.value + 1
         sessShort = null
         sessAt = 0L
         scheduleSave()
     }
 
-    /** Remove one card (long-press delete). */
+    /** Long-press menu: pin/unpin a card; favorites survive clear(). */
+    fun toggleFavorite(id: String) {
+        val list = _records.value.toMutableList()
+        val i = list.indexOfFirst { it.id == id }
+        if (i < 0) return
+        list[i] = list[i].copy(favorite = !list[i].favorite)
+        _records.value = list
+        _version.value = _version.value + 1
+        scheduleSave()
+    }
+
+    /** Remove one card from the long-press action menu (after confirmation). */
     fun delete(id: String) {
         val list = _records.value.toMutableList()
         if (list.removeAll { it.id == id }) {
@@ -382,6 +399,7 @@ class RailRepository(private val context: Context) {
                 o.put("rawPageTimes", pageTimes)
                 o.put("hits", r.hits)
                 o.put("quality", r.quality)
+                o.put("favorite", r.favorite)
                 o.put("address", r.address.toLong()); o.put("funcBits", r.funcBits)
                 o.put("bcd", r.bcd)
                 r.latitude?.let { o.put("latitude", it) }
@@ -456,6 +474,7 @@ class RailRepository(private val context: Context) {
                     rawPageTimes = pageTimes,
                     hits = o.optInt("hits", 1),
                     quality = o.optInt("quality", 0),
+                    favorite = o.optBoolean("favorite", false),
                     address = o.optLong("address", 0).toUInt(),
                     funcBits = o.optInt("funcBits"), bcd = o.optString("bcd", ""),
                     latitude = if (o.has("latitude")) o.getDouble("latitude") else null,
