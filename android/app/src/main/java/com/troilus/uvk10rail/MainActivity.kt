@@ -1374,9 +1374,8 @@ private fun RailMapSub(
                 it.latitude != null && it.longitude != null &&
                 /* A detail page without its own short half has no train number
                  * (the borrow from the session is display-only).  Plot only
-                 * records whose own short block named the train; otherwise the
-                 * map shows an anonymous or wrongly-labelled dot. */
-                it.trainKey.isNotEmpty() && it.displayTrain != "--"
+                 * records with a real number; raw-only cards never get a dot. */
+                !it.isRawOnly && it.displayTrain != "--"
         }.groupBy { it.displayTrain }.map { (no, list) ->
             RailMapView.TrainTrack(
                 no,

@@ -493,6 +493,20 @@ class RailRepository(private val context: Context) {
                     testFrame = o.optBoolean("testFrame"),
                     rawFrame = frame
                 )
+                /* Old builds could store a "-----" page as trainKey.  Keep
+                 * only digits so such cards become raw-only instead of
+                 * pretending to be a train. */
+                if (r.kind == RailRecord.Kind.LBJ) {
+                    val own = r.trainKey.filter { it in '0'..'9' }
+                    if (own != r.trainKey) {
+                        r.trainKey = own
+                        r.trainNumber = own.toIntOrNull() ?: 0
+                    } else if (r.trainNumber <= 0 && own.isNotEmpty()) {
+                        r.trainNumber = own.toIntOrNull() ?: 0
+                    }
+                    val borrowed = r.sessTrainKey.filter { it in '0'..'9' }
+                    if (borrowed != r.sessTrainKey) r.sessTrainKey = borrowed
+                }
                 list.add(r)
             }
             /* Repair what the old merge rules filed twice, then number the
@@ -503,7 +517,10 @@ class RailRepository(private val context: Context) {
                 if (list[i].seq <= 0) list[i].seq = next++
             }
             nextSeq = next
-            _records.value = list.take(300).toMutableList()
+            var plain = 0
+            _records.value = list.filter { r ->
+                r.favorite || plain++ < 300
+            }.toMutableList()
         } catch (e: Exception) { /* incompatible cache: start fresh */ }
     }
 }

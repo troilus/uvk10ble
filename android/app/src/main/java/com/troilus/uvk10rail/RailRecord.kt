@@ -152,13 +152,10 @@ data class RailRecord(
     val shownSpeed: String get() = if (speed != "-") speed else sessSpeed
     val shownKm: String get() = if (km != "-") km else sessKm
 
-    /** A page with no train number cannot be identified, even when one half
-     *  decoded; it is treated as raw-only and hidden by default. */
-    val hasTrainInfo: Boolean
-        get() = when (kind) {
-            Kind.LBJ -> trainKey.isNotEmpty() || sessTrainKey.isNotEmpty()
-            Kind.TDCS -> trainNumber > 0
-        }
+    /** A page with no own train number cannot be identified, even when one
+     *  half decoded; it is treated as raw-only and hidden by default.  The
+     *  borrowed session number is display-only and must not count here. */
+    val hasTrainInfo: Boolean get() = trainNumber > 0
 
     /** Raw-only for display/filtering: the parser gate or a missing number. */
     val isRawOnly: Boolean get() = quality == 2 || !hasTrainInfo
@@ -495,7 +492,9 @@ data class RailRecord(
 
             if (hasShort) {
                 val sb = shortCells
-                val digits = sb.take(6).filter { it != ' ' && it != '?' }.joinToString("")
+                /* Only digits are a train number: a "-----" page must leave
+                 * trainKey empty, otherwise it looks like a real 车次. */
+                val digits = sb.take(6).filter { it in '0'..'9' }.joinToString("")
                 if (digits.isNotEmpty()) {
                     r.trainKey = digits
                     r.trainNumber = digits.toIntOrNull() ?: 0
@@ -513,7 +512,7 @@ data class RailRecord(
                  * short rows for display only - trainKey stays empty so this
                  * page can never claim that train for merging. */
                 val sb = sess.toList()
-                val digits = sb.take(6).filter { it != ' ' && it != '?' }.joinToString("")
+                val digits = sb.take(6).filter { it in '0'..'9' }.joinToString("")
                 if (digits.isNotEmpty()) r.sessTrainKey = digits
                 if (sb.size >= 9 && bcdpad(sb.subList(6, 9), 3)) {
                     r.sessSpeed = digv(sb.subList(6, 9), 3).toString()
