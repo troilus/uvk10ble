@@ -12,6 +12,7 @@ import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.log2
 
 /**
  * Tile cache for the self-drawn slippy map.
@@ -226,6 +227,7 @@ object MapCameraState {
     private const val K_HAS_CENTER = "map_has_center"
     private const val K_USER_MOVED = "map_user_moved"
     private const val K_CENTERED = "map_centered_on_user"
+    private const val K_DENSITY_MIGRATED = "map_density_v2"
 
     var lat = 35.0
     var lon = 105.0
@@ -250,6 +252,25 @@ object MapCameraState {
         /* A restored camera is a deliberate view: do not let the first GPS fix
          * or a new train yank it away again.  The locate button still works. */
         centeredOnUser = true
+    }
+
+    /**
+     * One-off migration for the density-aware tiles: a zoom number now means
+     * 256 dp tiles instead of 256 px, so an old value would show a view about
+     * `density` times closer.  Subtract log2(density) once to keep the area
+     * the operator left behind; a fresh install is only marked as done.
+     */
+    fun migrateForDensity(context: Context, density: Float) {
+        val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (p.getBoolean(K_DENSITY_MIGRATED, false)) return
+        val hasCenter = p.getBoolean(K_HAS_CENTER, false)
+        if (hasCenter && density > 1f) {
+            val z = (p.getFloat(K_ZOOM, zoom) - log2(density))
+                .coerceIn(3f, RailMapView.MAX_ZOOM)
+            zoom = z
+            p.edit().putFloat(K_ZOOM, z).apply()
+        }
+        p.edit().putBoolean(K_DENSITY_MIGRATED, true).apply()
     }
 
     /** Persist after a drag, pinch, zoom button or programmatic center. */

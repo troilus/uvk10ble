@@ -32,6 +32,11 @@ class RailMapView @JvmOverloads constructor(
 ) : View(context, attrs) {
 
     private val tile = 256
+    /** Amap tiles carry their labels at 256 px; draw them at 256 dp so a
+     *  street name is the same size as in Amap's own app instead of a third
+     *  of it on a 3x phone. */
+    private val density = context.resources.displayMetrics.density
+    private var labelSizeSp = 13f
     private var zoom = MapCameraState.zoom
     private var centerLat = MapCameraState.lat   // GCJ-02
     private var centerLon = MapCameraState.lon   // GCJ-02
@@ -65,7 +70,7 @@ class RailMapView @JvmOverloads constructor(
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(160, 168, 178) }
     private val newestPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 120, 0) }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(20, 20, 20); textSize = 28f
+        color = Color.rgb(20, 20, 20); textSize = labelSizeSp * density
     }
     private val labelBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(190, 255, 255, 255)
@@ -74,10 +79,12 @@ class RailMapView @JvmOverloads constructor(
         color = Color.WHITE; style = Paint.Style.FILL
     }
     private val badgeStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(190, 190, 190); style = Paint.Style.STROKE; strokeWidth = 2f
+        color = Color.rgb(190, 190, 190); style = Paint.Style.STROKE
+        strokeWidth = 1.2f * density
     }
     private val badgeSelectedStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(46, 125, 50); style = Paint.Style.STROKE; strokeWidth = 3f
+        color = Color.rgb(46, 125, 50); style = Paint.Style.STROKE
+        strokeWidth = 1.8f * density
     }
     private val tilePaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val userPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -91,7 +98,7 @@ class RailMapView @JvmOverloads constructor(
     }
     private val ormPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val attributionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(55, 71, 79); textSize = 22f
+        color = Color.rgb(55, 71, 79); textSize = 10f * density
     }
     private val attributionBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(175, 255, 255, 255)
@@ -101,6 +108,15 @@ class RailMapView @JvmOverloads constructor(
     fun setRailOverlay(on: Boolean) {
         if (railOverlay == on) return
         railOverlay = on
+        invalidate()
+    }
+
+    /** Train-number badge size in sp; the bubble scales with the text. */
+    fun setLabelSize(sp: Float) {
+        val v = sp.coerceIn(8f, 20f)
+        if (v == labelSizeSp) return
+        labelSizeSp = v
+        labelPaint.textSize = v * density
         invalidate()
     }
 
@@ -272,9 +288,11 @@ class RailMapView @JvmOverloads constructor(
     private fun tileScale(): Float =
         2.0.pow((zoom - tileZoom().toFloat()).toDouble()).toFloat()
 
-    /** Screen zoom that shows `meters` across the view height. */
+    /** Screen zoom that shows `meters` across the view height.  Tiles are
+     *  drawn at 256 dp, so the resolution per tile pixel is density times the
+     *  metres per screen pixel. */
     private fun zoomForMeters(meters: Double, lat: Double, viewHeightPx: Int): Float {
-        val mpp = meters / viewHeightPx.coerceAtLeast(1).toDouble()
+        val mpp = meters * density / viewHeightPx.coerceAtLeast(1).toDouble()
         val z = log2(156543.03392 * cos(lat * PI / 180.0) / mpp)
         return z.toFloat().coerceIn(3f, MAX_ZOOM)
     }
@@ -287,7 +305,7 @@ class RailMapView @JvmOverloads constructor(
                 userMoved = true
                 val z = tileZoom()
                 val scale = tileScale()
-                val tilePx = (tile * scale).toDouble()
+                val tilePx = (tile * density * scale).toDouble()
                 val c = tileXY(centerLat, centerLon, z)
                 // distance is previous-current: moving the finger right (negative
                 // distanceX) must move the content right, i.e. decrease the
@@ -350,7 +368,7 @@ class RailMapView @JvmOverloads constructor(
     private fun drawTiles(canvas: Canvas) {
         val z = tileZoom()
         val scale = tileScale()
-        val tilePx = (tile * scale).toDouble()
+        val tilePx = (tile * density * scale).toDouble()
         val c = tileXY(centerLat, centerLon, z)
         val w = width
         val h = height
@@ -398,7 +416,7 @@ class RailMapView @JvmOverloads constructor(
         if (zoom < ORM_MIN_ZOOM) return
         val z = floor(zoom).toInt().coerceIn(ORM_MIN_ZOOM.toInt(), ORM_MAX_Z)
         val scale = 2.0.pow((zoom - z).toDouble()).toFloat()
-        val tilePx = tile * scale
+        val tilePx = tile * density * scale
         val half = (tilePx / 2).toFloat()
         val n = 1 shl z
         val nd = n.toDouble()
@@ -495,16 +513,16 @@ class RailMapView @JvmOverloads constructor(
         val text = "© OpenRailwayMap · © OpenStreetMap"
         val tw = attributionPaint.measureText(text)
         val fm = attributionPaint.fontMetrics
-        val left = 12f
-        val baseline = height - 14f
+        val left = 8f * density
+        val baseline = height - 8f * density
         canvas.drawRoundRect(
             RectF(
-                left - 6f,
-                baseline + fm.ascent - 3f,
-                left + tw + 6f,
-                baseline + fm.descent + 3f
+                left - 4f * density,
+                baseline + fm.ascent - 2f * density,
+                left + tw + 4f * density,
+                baseline + fm.descent + 2f * density
             ),
-            7f, 7f, attributionBg
+            4f * density, 4f * density, attributionBg
         )
         canvas.drawText(text, left, baseline, attributionPaint)
     }
@@ -518,19 +536,20 @@ class RailMapView @JvmOverloads constructor(
             val z = tileZoom()
             val scale = tileScale()
             val mpp = 156543.03392 * cos(la * PI / 180.0) /
-                    (2.0.pow(z.toDouble()) * scale.toDouble())
-            val r = (userAccuracy.toDouble() / mpp).toFloat().coerceIn(6f, 3000f)
+                    (2.0.pow(z.toDouble()) * scale.toDouble() * density)
+            val r = (userAccuracy.toDouble() / mpp).toFloat()
+                .coerceIn(6f * density, 3000f)
             canvas.drawCircle(x, y, r, accuracyPaint)
         }
-        canvas.drawCircle(x, y, 9f, userHalo)
-        canvas.drawCircle(x, y, 6f, userPaint)
+        canvas.drawCircle(x, y, 4.5f * density, userHalo)
+        canvas.drawCircle(x, y, 3f * density, userPaint)
     }
 
     /** Projection takes GCJ-02 coordinates (the tile space). */
     private fun project(lat: Double, lon: Double): Pair<Float, Float> {
         val z = tileZoom()
         val scale = tileScale()
-        val tilePx = (tile * scale).toDouble()
+        val tilePx = (tile * density * scale).toDouble()
         val c = tileXY(lat, lon, z)
         val cc = tileXY(centerLat, centerLon, z)
         return (((c.first - cc.first) * tilePx + width / 2).toFloat() to
@@ -538,6 +557,13 @@ class RailMapView @JvmOverloads constructor(
     }
 
     private fun drawTracks(canvas: Canvas) {
+        val ts = labelPaint.textSize
+        val dotR = 3f * density
+        val newestR = 5f * density
+        val padX = ts * 0.5f
+        val badgeH = ts * 1.5f
+        val gap = ts * 0.4f
+        val corner = badgeH * 0.3f
         for (track in trains) {
             if (track.fixes.isEmpty()) continue
             val pts = track.fixes.map { fix ->
@@ -547,7 +573,7 @@ class RailMapView @JvmOverloads constructor(
             val newestIdx = track.fixes.indices.maxByOrNull { track.fixes[it].timeMs } ?: 0
             for (i in pts.indices) {
                 canvas.drawCircle(pts[i].first, pts[i].second,
-                    if (i == newestIdx) 10f else 6f,
+                    if (i == newestIdx) newestR else dotR,
                     if (i == newestIdx) newestPaint else dotPaint)
             }
 
@@ -555,13 +581,13 @@ class RailMapView @JvmOverloads constructor(
             val p = pts[newestIdx]
             val text = track.no
             val tw = labelPaint.measureText(text)
-            val left = p.first - tw / 2 - 14f
-            val right = p.first + tw / 2 + 14f
-            val top = p.second - 34f
-            val bottom = p.second - 6f
+            val left = p.first - tw / 2 - padX
+            val right = p.first + tw / 2 + padX
+            val bottom = p.second - newestR - gap
+            val top = bottom - badgeH
             val rect = RectF(left, top, right, bottom)
-            canvas.drawRoundRect(rect, 10f, 10f, badgeFill)
-            canvas.drawRoundRect(rect, 10f, 10f,
+            canvas.drawRoundRect(rect, corner, corner, badgeFill)
+            canvas.drawRoundRect(rect, corner, corner,
                 if (selectedTrain == track.no) badgeSelectedStroke else badgeStroke)
             canvas.drawText(text,
                 p.first - tw / 2,
@@ -583,14 +609,14 @@ class RailMapView @JvmOverloads constructor(
         /** OpenRailwayMap still serves z=19, one level past the base map. */
         const val ORM_MAX_Z = 19
         /** Below this zoom the rail lines are unreadable; skip the layer. */
-        const val ORM_MIN_ZOOM = 10f
+        const val ORM_MIN_ZOOM = 11f
         /** Rail tiles started per frame, so the queue never floods. */
         const val ORM_PER_FRAME = 12
         /** Next-level tiles fetched in the background once this one is done. */
         const val ORM_PREFETCH = 6
         /** Display zoom may go past the tile level; the last real level is
          *  scaled up (overzoom) so pinch keeps working at street level. */
-        const val MAX_ZOOM = 20f
+        const val MAX_ZOOM = 19f
         /** Default centering is this many levels closer than the old 5 km
          *  frame, per the operator's field request. */
         const val ZOOM_BOOST = 2f

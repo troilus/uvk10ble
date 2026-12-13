@@ -150,6 +150,28 @@ data class RailRecord(
     val shownSpeed: String get() = if (speed != "-") speed else sessSpeed
     val shownKm: String get() = if (km != "-") km else sessKm
 
+    /**
+     * True only when the page decoded completely: no '?' cells, both halves of
+     * an LBJ report present (number, loco, position), or a TDCS frame with a
+     * real train number, valid kilometre post and known signal/crew codes.
+     * Notifications are gated on this so a half-heard page never pops up.
+     */
+    val isFullyDecoded: Boolean
+        get() = when (kind) {
+            Kind.LBJ -> quality == 0 && hasShort && hasDetail &&
+                bcd.isNotEmpty() && !bcd.contains('?') &&
+                trainKey.isNotEmpty() && trainNumber > 0 &&
+                registration.isNotEmpty() &&
+                latitude != null && longitude != null &&
+                shownSpeed != "-" && shownKm != "-"
+            Kind.TDCS -> rawFrame.size >= 45 && trainNumber > 0 &&
+                !testFrame && kmValid && station > 0 && locoNo > 0 && cars > 0 &&
+                trainClass.isNotEmpty() &&
+                sig != "--" && sig != "未知" &&
+                sigType != "--" && sigType != "未知" &&
+                crew != "--"
+        }
+
     /** Stable key for upsert merging (K1 history_merge priority). */
     val mergeKey: String
         get() = when (kind) {

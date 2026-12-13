@@ -6,8 +6,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -40,6 +43,11 @@ class RailRepository(private val context: Context) {
     private val _lastAdded = MutableStateFlow(0)
     /** seq of the card the list should scroll to and flash (0 = none yet). */
     val lastAdded: StateFlow<Int> = _lastAdded
+
+    /** Cards that just became fully decoded; the notifier decides whether the
+     *  operator wants a system notification for them. */
+    private val _completeEvents = MutableSharedFlow<RailRecord>(extraBufferCapacity = 16)
+    val completeEvents: SharedFlow<RailRecord> = _completeEvents.asSharedFlow()
 
     /** Window in which a detail page may borrow a train number for merging. */
     private val MERGE_TRAIN_MS = 10 * 60 * 1000L
@@ -102,7 +110,8 @@ class RailRepository(private val context: Context) {
                 sessAt = rec.timeMs
             }
 
-            val verdict = upsert(rec)
+            val up = upsert(rec)
+            val verdict = up.verdict
             /* What the page itself carried, not the card it was folded into:
              * a detail page has no train number of its own, and printing the
              * borrowed one here is what made two cards look identical. */
@@ -115,7 +124,10 @@ class RailRepository(private val context: Context) {
                 else -> "raw ${rec.bcd.length}c"
             }
             RailDebug.onRecord("$own -> $verdict")
-            if (verdict.isNotEmpty()) changed = true
+            if (verdict.isNotEmpty()) {
+                changed = true
+                if (up.record.isFullyDecoded) _completeEvents.tryEmit(up.record)
+            }
         }
         if (changed) {
             if (_records.value.size > 300) {
@@ -214,9 +226,12 @@ class RailRepository(private val context: Context) {
         return null
     }
 
-    /** Insert or update one train entry.  Returns a short verdict for the log,
-     *  or "" when nothing changed. */
-    private fun upsert(rec: RailRecord): String {
+    /** Insert or update one train entry.  The verdict is a short note for the
+     *  log ("" when nothing changed); the record is the card that was touched,
+     *  so the caller can check whether it is now fully decoded. */
+    private data class Upsert(val verdict: String, val record: RailRecord)
+
+    private fun upsert(rec: RailRecord): Upsert {
         val list = _records.value.toMutableList()
         val idx = entryIndex(rec)
         if (idx == null) {
@@ -224,8 +239,8 @@ class RailRepository(private val context: Context) {
             list.add(0, rec)
             _records.value = list
             _lastAdded.value = rec.seq
-            return "新卡 #${rec.seq} ${rec.displayTrain}" +
-                if (rec.quality == 2) "（仅原始码）" else ""
+            return Upsert("新卡 #${rec.seq} ${rec.displayTrain}" +
+                (if (rec.quality == 2) "（仅原始码）" else ""), rec)
         }
 
         /* Merge into a copy, never in place.  A RailRecord is a mutable data
@@ -261,7 +276,7 @@ class RailRepository(private val context: Context) {
             }
         }
         _records.value = list
-        return "并入 #${merged.seq} ${merged.displayTrain}"
+        return Upsert("并入 #${merged.seq} ${merged.displayTrain}", merged)
     }
 
     /** Older builds filed the same train twice: a detail page whose short half

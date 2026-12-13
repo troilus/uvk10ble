@@ -12,6 +12,7 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -21,6 +22,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -60,6 +62,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
@@ -109,6 +112,7 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -138,6 +142,13 @@ private fun formatBytes(bytes: Long): String = when {
     bytes < 1024 * 1024 -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
     else -> String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
 }
+
+/** POST_NOTIFICATIONS is only a runtime permission from Android 13. */
+private fun notifyPermissionGranted(context: Context): Boolean =
+    Build.VERSION.SDK_INT < 33 ||
+        ContextCompat.checkSelfPermission(
+            context, Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
 
 /** Great-circle distance in km between two WGS-84 points. */
 private fun distanceKmBetween(
@@ -169,6 +180,9 @@ class MainActivity : ComponentActivity() {
 
     private val linkState = MutableStateFlow<LinkState>(LinkState.Disconnected)
     private val activeTransport = MutableStateFlow<Transport?>(null)
+    /** Kept in a flow so Settings updates after the operator returns from the
+     *  system notification page (onResume refreshes it). */
+    private val notifyPermission = MutableStateFlow(false)
     private var pendingUsb: UsbDevice? = null
 
     private fun usbPermissionAction(): String = "$packageName.USB_PERMISSION"
@@ -185,6 +199,13 @@ class MainActivity : ComponentActivity() {
     ) { result ->
         if (result.values.any { it }) location.start()
         else toast("未授权定位，地图不会自动居中")
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        settings.setNotifyEnabled(granted)
+        if (!granted) toast("未授予通知权限，车次不会推送")
     }
 
     private val usbReceiver = object : BroadcastReceiver() {
@@ -225,12 +246,17 @@ class MainActivity : ComponentActivity() {
         repo = RailRepository(applicationContext)
         settings = SettingsStore(applicationContext)
         location = LocationTracker(applicationContext)
+        notifyPermission.value = notifyPermissionGranted(this)
         usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
         /* Before any map view exists: Settings shows the cache size even when
          * the operator has not opened the map tab yet. */
         TileStore.init(applicationContext)
         /* Restore the last map view (center/zoom) across process restarts. */
         MapCameraState.load(applicationContext)
+        /* Tiles switched from 256 px to 256 dp: keep the same visible area. */
+        MapCameraState.migrateForDensity(
+            applicationContext, resources.displayMetrics.density
+        )
 
         registerUsbReceiver()
         refreshUsbDevices()
@@ -243,6 +269,10 @@ class MainActivity : ComponentActivity() {
                 val showRawOnly by settings.showRawOnly.collectAsState()
                 val railOverlay by settings.railOverlay.collectAsState()
                 val showDebug by settings.showDebug.collectAsState()
+                val mapLabelSizeSp by settings.mapLabelSizeSp.collectAsState()
+                val notifyEnabled by settings.notifyEnabled.collectAsState()
+                val notifyNewOnly by settings.notifyNewOnly.collectAsState()
+                val notifyPerm by notifyPermission.collectAsState()
                 val fix by location.fix.collectAsState()
 
                 RailScreen(
@@ -251,6 +281,10 @@ class MainActivity : ComponentActivity() {
                     showRawOnly = showRawOnly,
                     railOverlay = railOverlay,
                     showDebug = showDebug,
+                    mapLabelSizeSp = mapLabelSizeSp,
+                    notifyEnabled = notifyEnabled,
+                    notifyNewOnly = notifyNewOnly,
+                    notifyPermission = notifyPerm,
                     bleDevices = scannedDevices.toList(),
                     usbDevices = usbDevices.toList(),
                     showBleDialog = showBleDialog.value,
@@ -273,6 +307,9 @@ class MainActivity : ComponentActivity() {
                     onToggleRawOnly = { settings.setShowRawOnly(it) },
                     onToggleRailOverlay = { settings.setRailOverlay(it) },
                     onToggleDebug = { settings.setShowDebug(it) },
+                    onToggleNotify = ::requestNotify,
+                    onToggleNotifyNewOnly = { settings.setNotifyNewOnly(it) },
+                    onLabelSize = { settings.setMapLabelSizeSp(it) },
                     onClear = { repo.clear() },
                     onDeleteRequest = { pendingDelete.value = it },
                     onDeleteConfirm = {
@@ -288,6 +325,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        notifyPermission.value = notifyPermissionGranted(this)
         refreshUsbDevices()
     }
 
@@ -390,6 +428,19 @@ class MainActivity : ComponentActivity() {
         val list = usb.devices().filter { usb.looksLikeSerial(it) }
         usbDevices.clear()
         usbDevices.addAll(list)
+    }
+
+    /** Enabling the switch asks for POST_NOTIFICATIONS first on Android 13+. */
+    private fun requestNotify(on: Boolean) {
+        if (!on) {
+            settings.setNotifyEnabled(false)
+            return
+        }
+        if (notifyPermissionGranted(this)) {
+            settings.setNotifyEnabled(true)
+        } else {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     private fun openBleDialog() {
@@ -538,6 +589,10 @@ private fun RailScreen(
     showRawOnly: Boolean,
     railOverlay: Boolean,
     showDebug: Boolean,
+    mapLabelSizeSp: Float,
+    notifyEnabled: Boolean,
+    notifyNewOnly: Boolean,
+    notifyPermission: Boolean,
     bleDevices: List<Pair<String, BluetoothDevice>>,
     usbDevices: List<UsbDevice>,
     showBleDialog: Boolean,
@@ -554,6 +609,9 @@ private fun RailScreen(
     onToggleRawOnly: (Boolean) -> Unit,
     onToggleRailOverlay: (Boolean) -> Unit,
     onToggleDebug: (Boolean) -> Unit,
+    onToggleNotify: (Boolean) -> Unit,
+    onToggleNotifyNewOnly: (Boolean) -> Unit,
+    onLabelSize: (Float) -> Unit,
     onClear: () -> Unit,
     onDeleteRequest: (RailRecord) -> Unit,
     onDeleteConfirm: () -> Unit,
@@ -568,6 +626,15 @@ private fun RailScreen(
     val debug by RailDebug.state.collectAsState()
     var mapCenter by remember { mutableStateOf<MapCenter?>(null) }
     var centerSeq by remember { mutableIntStateOf(0) }
+
+    /* System notifications: the repository emits cards that just became fully
+     * decoded; the notifier decides "new train only" vs "every report". */
+    val appContext = LocalContext.current.applicationContext
+    val notifier = remember { RailNotifier(appContext) }
+    LaunchedEffect(notifyEnabled, notifyNewOnly) {
+        if (!notifyEnabled) return@LaunchedEffect
+        repo.completeEvents.collect { notifier.onRecord(it, notifyNewOnly) }
+    }
 
     LaunchedEffect(tab) {
         if (tab == 1 && !locationAsked) {
@@ -722,6 +789,7 @@ private fun RailScreen(
                     centerRequest = mapCenter,
                     userFix = userFix,
                     railOverlay = railOverlay,
+                    labelSizeSp = mapLabelSizeSp,
                     onRequestLocation = onRequestLocation
                 )
                 else -> SettingsSub(
@@ -729,12 +797,19 @@ private fun RailScreen(
                     showRawOnly = showRawOnly,
                     railOverlay = railOverlay,
                     showDebug = showDebug,
+                    mapLabelSizeSp = mapLabelSizeSp,
+                    notifyEnabled = notifyEnabled,
+                    notifyNewOnly = notifyNewOnly,
+                    notifyPermission = notifyPermission,
                     onOpenBle = onOpenBle,
                     onOpenUsb = onOpenUsb,
                     onDisconnect = onDisconnect,
                     onToggleRawOnly = onToggleRawOnly,
                     onToggleRailOverlay = onToggleRailOverlay,
                     onToggleDebug = onToggleDebug,
+                    onToggleNotify = onToggleNotify,
+                    onToggleNotifyNewOnly = onToggleNotifyNewOnly,
+                    onLabelSize = onLabelSize,
                     onClear = onClear
                 )
             }
@@ -1221,6 +1296,7 @@ private fun RailMapSub(
     centerRequest: MapCenter?,
     userFix: LocationTracker.Fix?,
     railOverlay: Boolean,
+    labelSizeSp: Float,
     onRequestLocation: () -> Unit
 ) {
     var mapView by remember { mutableStateOf<RailMapView?>(null) }
@@ -1246,11 +1322,17 @@ private fun RailMapSub(
     Column(Modifier.fillMaxSize().clipToBounds()) {
         Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
             AndroidView(
-                factory = { ctx -> RailMapView(ctx).also { mapView = it } },
+                factory = { ctx ->
+                    RailMapView(ctx).also {
+                        mapView = it
+                        it.setLabelSize(labelSizeSp)
+                    }
+                },
                 modifier = Modifier.fillMaxSize()
             ) { view ->
                 view.setTracks(tracks)
                 view.setRailOverlay(railOverlay)
+                view.setLabelSize(labelSizeSp)
                 if (userFix != null) {
                     view.setUserLocation(userFix.lat, userFix.lon, userFix.accuracy)
                 }
@@ -1304,15 +1386,23 @@ private fun SettingsSub(
     showRawOnly: Boolean,
     railOverlay: Boolean,
     showDebug: Boolean,
+    mapLabelSizeSp: Float,
+    notifyEnabled: Boolean,
+    notifyNewOnly: Boolean,
+    notifyPermission: Boolean,
     onOpenBle: () -> Unit,
     onOpenUsb: () -> Unit,
     onDisconnect: () -> Unit,
     onToggleRawOnly: (Boolean) -> Unit,
     onToggleRailOverlay: (Boolean) -> Unit,
     onToggleDebug: (Boolean) -> Unit,
+    onToggleNotify: (Boolean) -> Unit,
+    onToggleNotifyNewOnly: (Boolean) -> Unit,
+    onLabelSize: (Float) -> Unit,
     onClear: () -> Unit
 ) {
     var confirmClear by remember { mutableStateOf(false) }
+    val ctx = LocalContext.current
     if (confirmClear) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
@@ -1457,6 +1547,57 @@ private fun SettingsSub(
             }
         }
         item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("地图标签大小", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "列车车次气泡的字号，当前 ${mapLabelSizeSp.roundToInt()}sp",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+                        /* Same white rounded badge as on the map, so the slider
+                         * has something to compare against. */
+                        Box(
+                            Modifier
+                                .background(Color.White, RoundedCornerShape(8.dp))
+                                .border(1.dp, Color(0xFFBEBEBE), RoundedCornerShape(8.dp))
+                                .padding(
+                                    horizontal = (mapLabelSizeSp * 0.5f).dp,
+                                    vertical = (mapLabelSizeSp * 0.25f).dp
+                                )
+                        ) {
+                            Text(
+                                "D846",
+                                fontSize = mapLabelSizeSp.sp,
+                                color = Color(0xFF141414)
+                            )
+                        }
+                    }
+                    Slider(
+                        value = mapLabelSizeSp,
+                        onValueChange = { onLabelSize(it.roundToInt().toFloat()) },
+                        valueRange = 8f..20f,
+                        steps = 11,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("8sp", fontSize = 11.sp, color = MaterialTheme.colorScheme.outline)
+                        Text("20sp", fontSize = 11.sp, color = MaterialTheme.colorScheme.outline)
+                    }
+                }
+            }
+        }
+        item {
             var cacheBytes by remember { mutableStateOf(-1L) }
             var confirmWipe by remember { mutableStateOf(false) }
             val ctx = LocalContext.current
@@ -1503,6 +1644,77 @@ private fun SettingsSub(
                         "浏览过的瓦片会存到手机上，切回地图时不再重新下载；" +
                             "超过上限时自动删除最旧的。",
                         fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
+            }
+        }
+        item { SectionTitle("通知") }
+        item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("车次通知", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "只推送解码完全正确的记录（无 ?，短报文+详情齐全）",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+                        Switch(checked = notifyEnabled, onCheckedChange = onToggleNotify)
+                    }
+                    if (notifyEnabled) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(top = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "仅新车次",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp
+                                )
+                                Text(
+                                    "同一车次每天只提醒一次；关闭后每条完整记录都提醒",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                            }
+                            Switch(
+                                checked = notifyNewOnly,
+                                onCheckedChange = onToggleNotifyNewOnly
+                            )
+                        }
+                        if (!notifyPermission) {
+                            Text(
+                                "系统通知权限未开启，下面的按钮去开启。",
+                                fontSize = 12.sp,
+                                color = Color(0xFFC62828),
+                                modifier = Modifier.padding(top = 8.dp)
+                            )
+                            TextButton(
+                                onClick = {
+                                    ctx.startActivity(
+                                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                            .putExtra(
+                                                Settings.EXTRA_APP_PACKAGE,
+                                                ctx.packageName
+                                            )
+                                    )
+                                },
+                                contentPadding = PaddingValues(0.dp)
+                            ) { Text("打开系统通知设置") }
+                        }
+                    }
+                    Text(
+                        "通知依赖 App 在后台运行；锁屏时也能收到。",
+                        fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.outline,
                         modifier = Modifier.padding(top = 6.dp)
                     )
