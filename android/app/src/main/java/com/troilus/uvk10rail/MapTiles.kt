@@ -228,10 +228,13 @@ object MapCameraState {
     private const val K_USER_MOVED = "map_user_moved"
     private const val K_CENTERED = "map_centered_on_user"
     private const val K_DENSITY_MIGRATED = "map_density_v2"
+    private const val K_BASE_SCALE = "map_base_scale"
 
     var lat = 35.0
     var lon = 105.0
     var zoom = 6f
+    /** Base-map text multiplier the saved zoom belongs to. */
+    var baseScale = 1f
     var hasCenter = false
     var userMoved = false
     var centeredOnUser = false
@@ -247,6 +250,7 @@ object MapCameraState {
         lat = Double.fromBits(p.getLong(K_LAT, lat.toRawBits()))
         lon = Double.fromBits(p.getLong(K_LON, lon.toRawBits()))
         zoom = p.getFloat(K_ZOOM, zoom)
+        baseScale = p.getFloat(K_BASE_SCALE, baseScale)
         hasCenter = true
         userMoved = p.getBoolean(K_USER_MOVED, false)
         /* A restored camera is a deliberate view: do not let the first GPS fix
@@ -279,6 +283,7 @@ object MapCameraState {
             .putLong(K_LAT, lat.toRawBits())
             .putLong(K_LON, lon.toRawBits())
             .putFloat(K_ZOOM, zoom)
+            .putFloat(K_BASE_SCALE, baseScale)
             .putBoolean(K_HAS_CENTER, hasCenter)
             .putBoolean(K_USER_MOVED, userMoved)
             .putBoolean(K_CENTERED, centeredOnUser)

@@ -3,6 +3,7 @@ package com.troilus.uvk10rail
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.roundToInt
 
 /** Small persisted UI preferences. */
 class SettingsStore(context: Context) {
@@ -50,6 +51,18 @@ class SettingsStore(context: Context) {
         prefs.edit().putFloat(KEY_MAP_LABEL_SIZE, v).apply()
     }
 
+    /** Base-map text multiplier (0.5–1.5).  1.0 is the density-correct size
+     *  (Amap's baked-in street names at 256 dp). */
+    private val _mapTextScale =
+        MutableStateFlow(prefs.getFloat(KEY_MAP_TEXT_SCALE, 1f))
+    val mapTextScale: StateFlow<Float> = _mapTextScale
+
+    fun setMapTextScale(value: Float) {
+        val v = (value * 20f).roundToInt() / 20f
+        _mapTextScale.value = v.coerceIn(0.5f, 1.5f)
+        prefs.edit().putFloat(KEY_MAP_TEXT_SCALE, _mapTextScale.value).apply()
+    }
+
     /** System notifications for fully decoded reports; off by default. */
     private val _notifyEnabled =
         MutableStateFlow(prefs.getBoolean(KEY_NOTIFY_ENABLED, false))
@@ -75,6 +88,7 @@ class SettingsStore(context: Context) {
         const val KEY_RAIL_OVERLAY = "rail_overlay"
         const val KEY_SHOW_DEBUG = "show_debug"
         const val KEY_MAP_LABEL_SIZE = "map_label_size_sp"
+        const val KEY_MAP_TEXT_SCALE = "map_text_scale"
         const val KEY_NOTIFY_ENABLED = "notify_enabled"
         const val KEY_NOTIFY_NEW_ONLY = "notify_new_only"
     }

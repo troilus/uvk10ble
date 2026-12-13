@@ -37,6 +37,8 @@ class RailMapView @JvmOverloads constructor(
      *  of it on a 3x phone. */
     private val density = context.resources.displayMetrics.density
     private var labelSizeSp = 13f
+    /** Extra multiplier on the base tiles (Settings 底图字号). */
+    private var baseScale = MapCameraState.baseScale
     private var zoom = MapCameraState.zoom
     private var centerLat = MapCameraState.lat   // GCJ-02
     private var centerLon = MapCameraState.lon   // GCJ-02
@@ -120,6 +122,20 @@ class RailMapView @JvmOverloads constructor(
         invalidate()
     }
 
+    /**
+     * Base-map text multiplier (Settings 底图字号).  Bigger tiles mean a
+     * smaller area at the same zoom, so the zoom is compensated by the ratio:
+     * the operator keeps the same place and range, only the street names grow.
+     */
+    fun setBaseScale(scale: Float) {
+        val v = scale.coerceIn(0.5f, 1.5f)
+        if (v == baseScale) return
+        zoom = (zoom - log2(v / baseScale)).coerceIn(3f, MAX_ZOOM)
+        baseScale = v
+        persistCamera()
+        invalidate()
+    }
+
     data class Fix(val lat: Double, val lon: Double, val timeMs: Long)
     data class TrainTrack(val no: String, val fixes: List<Fix>)
 
@@ -153,6 +169,7 @@ class RailMapView @JvmOverloads constructor(
         MapCameraState.lat = centerLat
         MapCameraState.lon = centerLon
         MapCameraState.zoom = zoom
+        MapCameraState.baseScale = baseScale
         MapCameraState.userMoved = userMoved
         MapCameraState.centeredOnUser = centeredOnUser
         MapCameraState.selectedTrain = selectedTrain
@@ -292,7 +309,8 @@ class RailMapView @JvmOverloads constructor(
      *  drawn at 256 dp, so the resolution per tile pixel is density times the
      *  metres per screen pixel. */
     private fun zoomForMeters(meters: Double, lat: Double, viewHeightPx: Int): Float {
-        val mpp = meters * density / viewHeightPx.coerceAtLeast(1).toDouble()
+        val mpp = meters * density * baseScale /
+            viewHeightPx.coerceAtLeast(1).toDouble()
         val z = log2(156543.03392 * cos(lat * PI / 180.0) / mpp)
         return z.toFloat().coerceIn(3f, MAX_ZOOM)
     }
@@ -305,7 +323,7 @@ class RailMapView @JvmOverloads constructor(
                 userMoved = true
                 val z = tileZoom()
                 val scale = tileScale()
-                val tilePx = (tile * density * scale).toDouble()
+                val tilePx = (tile * density * baseScale * scale).toDouble()
                 val c = tileXY(centerLat, centerLon, z)
                 // distance is previous-current: moving the finger right (negative
                 // distanceX) must move the content right, i.e. decrease the
@@ -368,7 +386,7 @@ class RailMapView @JvmOverloads constructor(
     private fun drawTiles(canvas: Canvas) {
         val z = tileZoom()
         val scale = tileScale()
-        val tilePx = (tile * density * scale).toDouble()
+        val tilePx = (tile * density * baseScale * scale).toDouble()
         val c = tileXY(centerLat, centerLon, z)
         val w = width
         val h = height
@@ -416,7 +434,7 @@ class RailMapView @JvmOverloads constructor(
         if (zoom < ORM_MIN_ZOOM) return
         val z = floor(zoom).toInt().coerceIn(ORM_MIN_ZOOM.toInt(), ORM_MAX_Z)
         val scale = 2.0.pow((zoom - z).toDouble()).toFloat()
-        val tilePx = tile * density * scale
+        val tilePx = tile * density * baseScale * scale
         val half = (tilePx / 2).toFloat()
         val n = 1 shl z
         val nd = n.toDouble()
@@ -536,7 +554,7 @@ class RailMapView @JvmOverloads constructor(
             val z = tileZoom()
             val scale = tileScale()
             val mpp = 156543.03392 * cos(la * PI / 180.0) /
-                    (2.0.pow(z.toDouble()) * scale.toDouble() * density)
+                    (2.0.pow(z.toDouble()) * scale.toDouble() * density * baseScale)
             val r = (userAccuracy.toDouble() / mpp).toFloat()
                 .coerceIn(6f * density, 3000f)
             canvas.drawCircle(x, y, r, accuracyPaint)
@@ -549,7 +567,7 @@ class RailMapView @JvmOverloads constructor(
     private fun project(lat: Double, lon: Double): Pair<Float, Float> {
         val z = tileZoom()
         val scale = tileScale()
-        val tilePx = (tile * density * scale).toDouble()
+        val tilePx = (tile * density * baseScale * scale).toDouble()
         val c = tileXY(lat, lon, z)
         val cc = tileXY(centerLat, centerLon, z)
         return (((c.first - cc.first) * tilePx + width / 2).toFloat() to

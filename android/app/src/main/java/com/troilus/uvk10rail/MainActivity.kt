@@ -270,6 +270,7 @@ class MainActivity : ComponentActivity() {
                 val railOverlay by settings.railOverlay.collectAsState()
                 val showDebug by settings.showDebug.collectAsState()
                 val mapLabelSizeSp by settings.mapLabelSizeSp.collectAsState()
+                val mapTextScale by settings.mapTextScale.collectAsState()
                 val notifyEnabled by settings.notifyEnabled.collectAsState()
                 val notifyNewOnly by settings.notifyNewOnly.collectAsState()
                 val notifyPerm by notifyPermission.collectAsState()
@@ -282,6 +283,7 @@ class MainActivity : ComponentActivity() {
                     railOverlay = railOverlay,
                     showDebug = showDebug,
                     mapLabelSizeSp = mapLabelSizeSp,
+                    mapTextScale = mapTextScale,
                     notifyEnabled = notifyEnabled,
                     notifyNewOnly = notifyNewOnly,
                     notifyPermission = notifyPerm,
@@ -310,6 +312,7 @@ class MainActivity : ComponentActivity() {
                     onToggleNotify = ::requestNotify,
                     onToggleNotifyNewOnly = { settings.setNotifyNewOnly(it) },
                     onLabelSize = { settings.setMapLabelSizeSp(it) },
+                    onTextScale = { settings.setMapTextScale(it) },
                     onClear = { repo.clear() },
                     onDeleteRequest = { pendingDelete.value = it },
                     onDeleteConfirm = {
@@ -590,6 +593,7 @@ private fun RailScreen(
     railOverlay: Boolean,
     showDebug: Boolean,
     mapLabelSizeSp: Float,
+    mapTextScale: Float,
     notifyEnabled: Boolean,
     notifyNewOnly: Boolean,
     notifyPermission: Boolean,
@@ -612,6 +616,7 @@ private fun RailScreen(
     onToggleNotify: (Boolean) -> Unit,
     onToggleNotifyNewOnly: (Boolean) -> Unit,
     onLabelSize: (Float) -> Unit,
+    onTextScale: (Float) -> Unit,
     onClear: () -> Unit,
     onDeleteRequest: (RailRecord) -> Unit,
     onDeleteConfirm: () -> Unit,
@@ -790,6 +795,7 @@ private fun RailScreen(
                     userFix = userFix,
                     railOverlay = railOverlay,
                     labelSizeSp = mapLabelSizeSp,
+                    textScale = mapTextScale,
                     onRequestLocation = onRequestLocation
                 )
                 else -> SettingsSub(
@@ -798,6 +804,7 @@ private fun RailScreen(
                     railOverlay = railOverlay,
                     showDebug = showDebug,
                     mapLabelSizeSp = mapLabelSizeSp,
+                    mapTextScale = mapTextScale,
                     notifyEnabled = notifyEnabled,
                     notifyNewOnly = notifyNewOnly,
                     notifyPermission = notifyPermission,
@@ -810,6 +817,7 @@ private fun RailScreen(
                     onToggleNotify = onToggleNotify,
                     onToggleNotifyNewOnly = onToggleNotifyNewOnly,
                     onLabelSize = onLabelSize,
+                    onTextScale = onTextScale,
                     onClear = onClear
                 )
             }
@@ -1297,6 +1305,7 @@ private fun RailMapSub(
     userFix: LocationTracker.Fix?,
     railOverlay: Boolean,
     labelSizeSp: Float,
+    textScale: Float,
     onRequestLocation: () -> Unit
 ) {
     var mapView by remember { mutableStateOf<RailMapView?>(null) }
@@ -1326,6 +1335,7 @@ private fun RailMapSub(
                     RailMapView(ctx).also {
                         mapView = it
                         it.setLabelSize(labelSizeSp)
+                        it.setBaseScale(textScale)
                     }
                 },
                 modifier = Modifier.fillMaxSize()
@@ -1333,6 +1343,7 @@ private fun RailMapSub(
                 view.setTracks(tracks)
                 view.setRailOverlay(railOverlay)
                 view.setLabelSize(labelSizeSp)
+                view.setBaseScale(textScale)
                 if (userFix != null) {
                     view.setUserLocation(userFix.lat, userFix.lon, userFix.accuracy)
                 }
@@ -1387,6 +1398,7 @@ private fun SettingsSub(
     railOverlay: Boolean,
     showDebug: Boolean,
     mapLabelSizeSp: Float,
+    mapTextScale: Float,
     notifyEnabled: Boolean,
     notifyNewOnly: Boolean,
     notifyPermission: Boolean,
@@ -1399,6 +1411,7 @@ private fun SettingsSub(
     onToggleNotify: (Boolean) -> Unit,
     onToggleNotifyNewOnly: (Boolean) -> Unit,
     onLabelSize: (Float) -> Unit,
+    onTextScale: (Float) -> Unit,
     onClear: () -> Unit
 ) {
     var confirmClear by remember { mutableStateOf(false) }
@@ -1543,6 +1556,48 @@ private fun SettingsSub(
                         )
                     }
                     Switch(checked = railOverlay, onCheckedChange = onToggleRailOverlay)
+                }
+            }
+        }
+        item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("底图字号", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "街道名/地名的字号，当前 " +
+                                    "${(mapTextScale * 100).roundToInt()}%",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+                    }
+                    Slider(
+                        value = mapTextScale,
+                        onValueChange = { onTextScale(it) },
+                        valueRange = 0.5f..1.5f,
+                        steps = 19,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("50%", fontSize = 11.sp, color = MaterialTheme.colorScheme.outline)
+                        Text("150%", fontSize = 11.sp, color = MaterialTheme.colorScheme.outline)
+                    }
+                    Text(
+                        "调大后街道名更清楚，但高德只提供 256px 瓦片，倍率越高越软；" +
+                            "列车标签用下面的滑杆。",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
                 }
             }
         }
