@@ -4,12 +4,15 @@ import android.Manifest
 import android.app.PendingIntent
 import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -137,6 +140,10 @@ private data class MapCenter(val lat: Double, val lon: Double, val seq: Int)
 
 private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
+private const val KEY_LAST_UPDATE_CHECK = "update_last_check"
+private const val KEY_PROMPTED_UPDATE = "update_prompted_code"
+private const val UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000L
+
 /** 0 B / 512 KB / 3.4 MB for the map cache line. */
 private fun formatBytes(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
@@ -180,6 +187,9 @@ class MainActivity : ComponentActivity() {
     private val pendingDelete = mutableStateOf<RailRecord?>(null)
     /** Card whose long-press menu is open. */
     private val pendingAction = mutableStateOf<RailRecord?>(null)
+    /** Release offered by the update dialog (null = no dialog). */
+    private val updateInfo = mutableStateOf<AppUpdate?>(null)
+    private val checkingUpdate = mutableStateOf(false)
 
     private val linkState = MutableStateFlow<LinkState>(LinkState.Disconnected)
     private val activeTransport = MutableStateFlow<Transport?>(null)
@@ -278,6 +288,7 @@ class MainActivity : ComponentActivity() {
                 val notifyNewOnly by settings.notifyNewOnly.collectAsState()
                 val notifyPerm by notifyPermission.collectAsState()
                 val fix by location.fix.collectAsState()
+                val checking by checkingUpdate
 
                 RailScreen(
                     repo = repo,
@@ -290,6 +301,7 @@ class MainActivity : ComponentActivity() {
                     notifyEnabled = notifyEnabled,
                     notifyNewOnly = notifyNewOnly,
                     notifyPermission = notifyPerm,
+                    checkingUpdate = checking,
                     bleDevices = scannedDevices.toList(),
                     usbDevices = usbDevices.toList(),
                     showBleDialog = showBleDialog.value,
@@ -317,6 +329,8 @@ class MainActivity : ComponentActivity() {
                     onToggleNotifyNewOnly = { settings.setNotifyNewOnly(it) },
                     onLabelSize = { settings.setMapLabelSizeSp(it) },
                     onTextScale = { settings.setMapTextScale(it) },
+                    onCheckUpdate = { checkForUpdate(manual = true) },
+                    onFeedback = ::sendFeedback,
                     onClear = { repo.clear() },
                     onCardLongPress = { pendingAction.value = it },
                     onToggleFavorite = { repo.toggleFavorite(it.id) },
@@ -329,7 +343,51 @@ class MainActivity : ComponentActivity() {
                     onDeleteCancel = { pendingDelete.value = null },
                     onRequestLocation = ::ensureLocation
                 )
+
+                val upd = updateInfo.value
+                if (upd != null) {
+                    AlertDialog(
+                        onDismissRequest = { updateInfo.value = null },
+                        title = { Text("发现新版本 ${upd.version}") },
+                        text = {
+                            Column {
+                                Text(
+                                    "当前版本 ${BuildConfig.VERSION_NAME}",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                                if (upd.notes.isEmpty()) {
+                                    Text(
+                                        "建议更新到最新版本。",
+                                        modifier = Modifier.padding(top = 8.dp)
+                                    )
+                                } else {
+                                    Spacer(Modifier.height(8.dp))
+                                    upd.notes.forEach { note ->
+                                        Text("· $note", fontSize = 13.sp)
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                openUpdate(upd.url)
+                                updateInfo.value = null
+                            }) { Text("下载") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { updateInfo.value = null }) {
+                                Text("稍后")
+                            }
+                        }
+                    )
+                }
             }
+        }
+
+        lifecycleScope.launch {
+            delay(1500)
+            checkForUpdate(manual = false)
         }
     }
 
@@ -438,6 +496,61 @@ class MainActivity : ComponentActivity() {
         val list = usb.devices().filter { usb.looksLikeSerial(it) }
         usbDevices.clear()
         usbDevices.addAll(list)
+    }
+
+    /** Auto check at most every 12 h; manual always.  A new version prompts
+     *  once per versionCode unless the operator taps 检查更新 themselves. */
+    private fun checkForUpdate(manual: Boolean) {
+        if (checkingUpdate.value) return
+        val prefs = getSharedPreferences("lbj_companion", Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        if (!manual && now - prefs.getLong(KEY_LAST_UPDATE_CHECK, 0L) <
+            UPDATE_CHECK_INTERVAL_MS
+        ) return
+        checkingUpdate.value = true
+        lifecycleScope.launch {
+            val info = UpdateChecker.fetch()
+            checkingUpdate.value = false
+            prefs.edit()
+                .putLong(KEY_LAST_UPDATE_CHECK, System.currentTimeMillis())
+                .apply()
+            if (info == null) {
+                if (manual) toast("检查更新失败，请稍后重试")
+                return@launch
+            }
+            if (info.versionCode <= BuildConfig.VERSION_CODE) {
+                if (manual) toast("当前已是最新版")
+                return@launch
+            }
+            if (!manual && prefs.getInt(KEY_PROMPTED_UPDATE, 0) >= info.versionCode) {
+                return@launch
+            }
+            prefs.edit().putInt(KEY_PROMPTED_UPDATE, info.versionCode).apply()
+            updateInfo.value = info
+        }
+    }
+
+    private fun openUpdate(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Exception) {
+            toast("无法打开下载链接")
+        }
+    }
+
+    /** Feedback mail: blank body, just the recipient and a versioned subject. */
+    private fun sendFeedback() {
+        val intent = Intent(Intent.ACTION_SENDTO).apply {
+            data = Uri.parse("mailto:troilus@outlook.com")
+            putExtra(Intent.EXTRA_SUBJECT, "LBJ固件伴侣 ${BuildConfig.VERSION_NAME} 反馈")
+        }
+        try {
+            startActivity(intent)
+        } catch (_: Exception) {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("email", "troilus@outlook.com"))
+            toast("未找到邮件应用，地址已复制：troilus@outlook.com")
+        }
     }
 
     /** Enabling the switch asks for POST_NOTIFICATIONS first on Android 13+. */
@@ -604,6 +717,7 @@ private fun RailScreen(
     notifyEnabled: Boolean,
     notifyNewOnly: Boolean,
     notifyPermission: Boolean,
+    checkingUpdate: Boolean,
     bleDevices: List<Pair<String, BluetoothDevice>>,
     usbDevices: List<UsbDevice>,
     showBleDialog: Boolean,
@@ -625,6 +739,8 @@ private fun RailScreen(
     onToggleNotifyNewOnly: (Boolean) -> Unit,
     onLabelSize: (Float) -> Unit,
     onTextScale: (Float) -> Unit,
+    onCheckUpdate: () -> Unit,
+    onFeedback: () -> Unit,
     onClear: () -> Unit,
     onCardLongPress: (RailRecord) -> Unit,
     onToggleFavorite: (RailRecord) -> Unit,
@@ -856,6 +972,7 @@ private fun RailScreen(
                     notifyEnabled = notifyEnabled,
                     notifyNewOnly = notifyNewOnly,
                     notifyPermission = notifyPermission,
+                    checkingUpdate = checkingUpdate,
                     onOpenBle = onOpenBle,
                     onOpenUsb = onOpenUsb,
                     onDisconnect = onDisconnect,
@@ -866,6 +983,8 @@ private fun RailScreen(
                     onToggleNotifyNewOnly = onToggleNotifyNewOnly,
                     onLabelSize = onLabelSize,
                     onTextScale = onTextScale,
+                    onCheckUpdate = onCheckUpdate,
+                    onFeedback = onFeedback,
                     onClear = onClear
                 )
             }
@@ -1459,6 +1578,7 @@ private fun SettingsSub(
     notifyEnabled: Boolean,
     notifyNewOnly: Boolean,
     notifyPermission: Boolean,
+    checkingUpdate: Boolean,
     onOpenBle: () -> Unit,
     onOpenUsb: () -> Unit,
     onDisconnect: () -> Unit,
@@ -1469,6 +1589,8 @@ private fun SettingsSub(
     onToggleNotifyNewOnly: (Boolean) -> Unit,
     onLabelSize: (Float) -> Unit,
     onTextScale: (Float) -> Unit,
+    onCheckUpdate: () -> Unit,
+    onFeedback: () -> Unit,
     onClear: () -> Unit
 ) {
     var confirmClear by remember { mutableStateOf(false) }
@@ -1899,11 +2021,56 @@ private fun SettingsSub(
                 colors = CardDefaults.cardColors(containerColor = Color.White),
                 border = BorderStroke(1.dp, Color(0xFFE3EAF3))
             ) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("检查更新", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "当前版本 ${BuildConfig.VERSION_NAME}",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+                        Button(onClick = onCheckUpdate, enabled = !checkingUpdate) {
+                            Text(if (checkingUpdate) "检查中…" else "检查")
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("交流反馈", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "发邮件到 troilus@outlook.com",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                    }
+                    OutlinedButton(onClick = onFeedback) { Text("发邮件") }
+                }
+            }
+        }
+        item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
                 Column(
                     Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("LBJ固件伴侣 0.0.8", fontWeight = FontWeight.SemiBold)
+                    Text("LBJ固件伴侣 0.0.9", fontWeight = FontWeight.SemiBold)
                     Text(
                         "K1 / K5 V3 可走 USB Type-C 直连或 K 头写频线；K10 Pro 可走蓝牙或 USB。",
                         fontSize = 12.sp,
