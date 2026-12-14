@@ -101,6 +101,7 @@ class BleManager(private val appContext: Context) {
     private var connectDeferred: CompletableDeferred<Boolean>? = null
     private var writeAck: CompletableDeferred<Boolean>? = null
     private var descriptorAck: CompletableDeferred<Boolean>? = null
+    private var mtuAck: CompletableDeferred<Int>? = null
     private var readAck: CompletableDeferred<ByteArray?>? = null
     private var mtu = 23
     private var scanCallback: ScanCallback? = null
@@ -170,6 +171,8 @@ class BleManager(private val appContext: Context) {
         writeAck = null
         descriptorAck?.complete(false)
         descriptorAck = null
+        mtuAck?.complete(23)
+        mtuAck = null
         readAck?.complete(null)
         readAck = null
         parser.reset()
@@ -203,6 +206,8 @@ class BleManager(private val appContext: Context) {
                     writeAck = null
                     descriptorAck?.complete(false)
                     descriptorAck = null
+                    mtuAck?.complete(23)
+                    mtuAck = null
                     readAck?.complete(null)
                     readAck = null
                     notifyChar = null; writeChar = null
@@ -270,11 +275,6 @@ class BleManager(private val appContext: Context) {
                 connectDeferred?.complete(false)
                 return
             }
-            if (dialect == Dialect.K1_ADAPTER) {
-                /* One 0x0741 can be 152 B; at MTU 23 that is 8 notifications
-                 * per 200 ms poll.  Ask for a bigger MTU once. */
-                g.requestMtu(185)
-            }
             @Suppress("DEPRECATION")
             g.setCharacteristicNotification(n, true)
             val cccd = n.getDescriptor(cccdUuid)
@@ -309,16 +309,30 @@ class BleManager(private val appContext: Context) {
             val ok = status == BluetoothGatt.GATT_SUCCESS
             descriptorAck?.complete(ok)
             descriptorAck = null
-            if (ok) {
-                RailDebug.note(
-                    if (dialect == Dialect.K10_PRO) "BLE 方言：K10 Pro FF12"
-                    else "BLE 方言：K 头适配器 FF02/FF01")
-                _state.value = BleState.Connected
-                connectDeferred?.complete(true)
-            } else {
+            if (!ok) {
                 _state.value = BleState.Error("开启通知失败 (status=$status)")
                 connectDeferred?.complete(false)
+                return
             }
+            if (dialect == Dialect.K1_ADAPTER) {
+                /* Ask for a bigger MTU only after the CCCD write completed;
+                 * requestMtu also blocks the GATT queue. */
+                mtuAck = CompletableDeferred()
+                if (!g.requestMtu(185)) {
+                    mtuAck = null
+                    finishConnected()
+                }
+            } else {
+                finishConnected()
+            }
+        }
+
+        fun finishConnected() {
+            RailDebug.note(
+                if (dialect == Dialect.K10_PRO) "BLE 方言：K10 Pro FF12"
+                else "BLE 方言：K 头适配器 FF02/FF01")
+            _state.value = BleState.Connected
+            connectDeferred?.complete(true)
         }
 
         override fun onCharacteristicChanged(
@@ -363,6 +377,12 @@ class BleManager(private val appContext: Context) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 this@BleManager.mtu = mtu
                 RailDebug.log("BLE", "MTU $mtu")
+            }
+            val ack = mtuAck
+            mtuAck = null
+            if (ack != null) {
+                ack.complete(mtu)
+                finishConnected()
             }
         }
     }
@@ -584,6 +604,8 @@ class BleManager(private val appContext: Context) {
         writeAck = null
         descriptorAck?.complete(false)
         descriptorAck = null
+        mtuAck?.complete(23)
+        mtuAck = null
         readAck?.complete(null)
         readAck = null
         writeChar = null
