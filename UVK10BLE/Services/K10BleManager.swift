@@ -121,6 +121,7 @@ final class K10BleManager: NSObject, ObservableObject {
     private var activePeripheral: CBPeripheral?
     private var writeChar: CBCharacteristic?
     private var notifyChar: CBCharacteristic?
+    private var configChar: CBCharacteristic?
     private var sessionId: UInt32 = K10Protocol.defaultSessionId
 
     private let parser = K10Protocol.StreamParser()
@@ -308,6 +309,7 @@ final class K10BleManager: NSObject, ObservableObject {
         activePeripheral = nil
         writeChar = nil
         notifyChar = nil
+        configChar = nil
         firmwareVersion = ""
         dialect = .unknown
         parser.reset()
@@ -401,10 +403,30 @@ final class K10BleManager: NSObject, ObservableObject {
 
     // MARK: - High-Level Stock Commands
 
+    /// BF_Writer ships with AE10 = 0; until the module UART is programmed to
+    /// 9600 the bridge forwards nothing.  The vendor app writes it on every
+    /// connection; the write is queued before the 0x0514 that follows.
+    private func configureModuleBaud() async {
+        guard let ch = configChar, let p = activePeripheral else { return }
+        let canWrite = ch.properties.contains(.write)
+        let canWriteNr = ch.properties.contains(.writeWithoutResponse)
+        guard canWrite || canWriteNr else {
+            log("AE10 not writable; module baud left unchanged")
+            return
+        }
+        let value = Data([0x80, 0x25, 0x00, 0x00]) // 9600 u32 LE
+        let type: CBCharacteristicWriteType = canWrite ? .withResponse : .withoutResponse
+        p.writeValue(value, for: ch, type: type)
+        log("K-head bridge AE10 = 9600 (module UART)")
+        try? await Task.sleep(nanoseconds: 150_000_000)
+    }
+
     func handshake(latDeg: Double? = nil, lonDeg: Double? = nil, altitudeMeters: Double? = nil) async throws -> String {
         if dialect == .k1Adapter {
-            /* K-head bridge: 0x0514 -> 0x0515 (16-byte version).  It only
-             * carries the timestamp; the K1 firmware has no phone GPS slot. */
+            /* K-head bridge: program the module UART first, then 0x0514 ->
+             * 0x0515 (16-byte version).  It only carries the timestamp; the
+             * K1 firmware has no phone GPS slot. */
+            await configureModuleBaud()
             let rep = try await sendCommand(
                 K10Protocol.K1Vcp.makeDevInfo(),
                 expectReply: K10Protocol.K1Vcp.repDevInfo,
@@ -580,6 +602,11 @@ final class K10BleManager: NSObject, ObservableObject {
         let s = uuid.uuidString.uppercased()
         return s == K10Protocol.uartNotifyCharUUID || s.hasPrefix("0000\(K10Protocol.uartNotifyCharUUID)")
     }
+
+    private func isK1ConfigChar(_ uuid: CBUUID) -> Bool {
+        let s = uuid.uuidString.uppercased()
+        return s == K10Protocol.uartConfigCharUUID || s.hasPrefix("0000\(K10Protocol.uartConfigCharUUID)")
+    }
 }
 
 // MARK: - CoreBluetooth Delegates
@@ -723,6 +750,8 @@ extension K10BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
                         self.writeChar = ch
                     } else if self.isK1NotifyChar(ch.uuid) {
                         self.notifyChar = ch
+                    } else if self.isK1ConfigChar(ch.uuid) {
+                        self.configChar = ch
                     }
                 }
             }

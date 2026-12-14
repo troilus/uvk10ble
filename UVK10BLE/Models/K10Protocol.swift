@@ -253,6 +253,8 @@ enum K10Protocol {
     static let uartServiceUUID = "FF00"
     static let uartWriteCharUUID = "FF02"
     static let uartNotifyCharUUID = "FF01"
+    /// BF_Writer's module UART baud register (u32 LE Hz).  Not a data path.
+    static let uartConfigCharUUID = "AE10"
 
     /// UV-K1/K5 V3 VCP framing, as carried by a BF_Writer-style K-head BLE
     /// bridge.  The bridge is a transparent UART pipe, so these are the same

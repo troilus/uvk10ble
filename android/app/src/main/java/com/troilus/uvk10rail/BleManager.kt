@@ -8,6 +8,7 @@ import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
@@ -23,6 +24,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -31,6 +33,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import java.util.Locale
@@ -68,6 +71,9 @@ class BleManager(private val appContext: Context) {
         java.util.UUID.fromString("0000ff02-0000-1000-8000-00805f9b34fb")
     private val uartNotifyUuid =
         java.util.UUID.fromString("0000ff01-0000-1000-8000-00805f9b34fb")
+    /** BF_Writer's module UART baud register (u32 LE Hz).  Not a data path. */
+    private val uartConfigUuid =
+        java.util.UUID.fromString("0000ae10-0000-1000-8000-00805f9b34fb")
 
     private val tag = "BleManager"
     private val bluetoothManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -77,6 +83,7 @@ class BleManager(private val appContext: Context) {
     private var gatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
     private var notifyChar: BluetoothGattCharacteristic? = null
+    private var configChar: BluetoothGattCharacteristic? = null
     private val parser = BleProtocol.StreamParser()
     private val k1Parser = UvVcpProtocol.StreamParser()
 
@@ -154,6 +161,7 @@ class BleManager(private val appContext: Context) {
         mtu = 23
         writeChar = null
         notifyChar = null
+        configChar = null
         writeAck?.complete(false)
         writeAck = null
         parser.reset()
@@ -186,6 +194,7 @@ class BleManager(private val appContext: Context) {
                     writeAck?.complete(false)
                     writeAck = null
                     notifyChar = null; writeChar = null
+                    configChar = null
                     dialect = Dialect.UNKNOWN
                     lastFrameMs = 0L
                     mtu = 23
@@ -213,12 +222,14 @@ class BleManager(private val appContext: Context) {
                  * (indicate) may live in FF00 or another service, so look for
                  * the pair inside one service first, then anywhere. */
                 dialect = Dialect.K1_ADAPTER
+                var k1Service: BluetoothGattService? = null
                 for (s in g.services) {
                     val w = s.getCharacteristic(uartWriteUuid)
                     val n = s.getCharacteristic(uartNotifyUuid)
                     if (w != null && n != null) {
                         writeChar = w
                         notifyChar = n
+                        k1Service = s
                         break
                     }
                 }
@@ -228,6 +239,14 @@ class BleManager(private val appContext: Context) {
                             uartWriteUuid -> writeChar = c
                             uartNotifyUuid -> notifyChar = c
                         }
+                    }
+                }
+                /* AE10 is the module's UART baud register, not a data path. */
+                configChar = k1Service?.getCharacteristic(uartConfigUuid)
+                if (configChar == null) {
+                    for (s in g.services) {
+                        val c = s.getCharacteristic(uartConfigUuid)
+                        if (c != null) { configChar = c; break }
                     }
                 }
             }
@@ -379,6 +398,65 @@ class BleManager(private val appContext: Context) {
         }
     }
 
+    /**
+     * BF_Writer-style K-head bridges ship with their UART baud register
+     * (0xAE10, u32 LE Hz) at 0; until it is written the bridge forwards
+     * nothing and the radio never answers.  The vendor app writes 9600 on
+     * every connection, so do the same before the first 0x0514.
+     */
+    suspend fun prepareK1Link() {
+        if (dialect != Dialect.K1_ADAPTER) return
+        val ch = configChar ?: return
+        val g = gatt ?: throw IllegalStateException("未连接")
+        val value = byteArrayOf(0x80.toByte(), 0x25, 0x00, 0x00) // 9600 u32 LE
+        val canWrite =
+            (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
+        val canWriteNr = (ch.properties and
+                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        if (!canWrite && !canWriteNr) {
+            RailDebug.log("BLE", "AE10 不可写，跳过模块波特率")
+            return
+        }
+        if (canWrite) {
+            writeAck = CompletableDeferred()
+            val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                g.writeCharacteristic(
+                    ch, value, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                ) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                ch.value = value
+                @Suppress("DEPRECATION")
+                g.writeCharacteristic(ch)
+            }
+            if (!started) {
+                writeAck = null
+                throw IllegalStateException("AE10 写入失败")
+            }
+            val ack = withTimeoutOrNull(2000) { writeAck?.await() }
+            writeAck = null
+            if (ack == false) throw IllegalStateException("AE10 写入失败")
+            if (ack == null) RailDebug.log("BLE", "AE10 写入未回执，继续")
+        } else {
+            val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                g.writeCharacteristic(
+                    ch, value, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                ) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                @Suppress("DEPRECATION")
+                ch.value = value
+                @Suppress("DEPRECATION")
+                g.writeCharacteristic(ch)
+            }
+            if (!started) throw IllegalStateException("AE10 写入失败")
+        }
+        RailDebug.log("BLE", "AE10 = 9600（K 头模块串口）")
+        /* Give the bridge a moment to apply the new UART rate. */
+        delay(150)
+    }
+
     suspend fun handshake(latDeg: Double? = null, lonDeg: Double? = null) {
         if (dialect == Dialect.K1_ADAPTER) {
             /* 0x0514 -> 0x0515 (16-byte version).  K1 CMD_0514 also turns the
@@ -411,6 +489,7 @@ class BleManager(private val appContext: Context) {
         writeAck = null
         writeChar = null
         notifyChar = null
+        configChar = null
         dialect = Dialect.UNKNOWN
         lastFrameMs = 0L
         mtu = 23

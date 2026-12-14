@@ -671,6 +671,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        try {
+            /* BF_Writer ships with AE10 = 0; the bridge forwards nothing
+             * until the module UART is programmed to 9600. */
+            ble.prepareK1Link()
+        } catch (e: Exception) {
+            linkState.value = LinkState.Error(
+                "K 头适配器波特率写入失败：${e.message ?: "未知错误"}")
+            activeTransport.value = null
+            ble.disconnect()
+            return
+        }
         try { ble.handshake() } catch (_: Exception) { }
         if (firstFrame.await() == null) {
             linkState.value = LinkState.Error(
