@@ -131,7 +131,7 @@ private struct RailNativeMapView: UIViewRepresentable {
 
     static func timeText(_ d: Date) -> String {
         let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
+        f.dateFormat = "yyyy/MM/dd HH:mm:ss"
         return f.string(from: d)
     }
 

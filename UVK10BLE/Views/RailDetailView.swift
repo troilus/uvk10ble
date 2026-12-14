@@ -12,7 +12,7 @@ struct RailDetailView: View {
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
+        f.dateFormat = "yyyy/MM/dd HH:mm:ss"
         return f
     }()
 

@@ -712,10 +712,18 @@ extension K10BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
             }
             let chars = service.characteristics ?? []
             for ch in chars {
-                if self.isWriteChar(ch.uuid) || self.isK1WriteChar(ch.uuid) {
-                    self.writeChar = ch
-                } else if self.isNotifyChar(ch.uuid) || self.isK1NotifyChar(ch.uuid) {
-                    self.notifyChar = ch
+                if self.dialect == .k10Pro {
+                    if self.isWriteChar(ch.uuid) {
+                        self.writeChar = ch
+                    } else if self.isNotifyChar(ch.uuid) {
+                        self.notifyChar = ch
+                    }
+                } else {
+                    if self.isK1WriteChar(ch.uuid) {
+                        self.writeChar = ch
+                    } else if self.isK1NotifyChar(ch.uuid) {
+                        self.notifyChar = ch
+                    }
                 }
             }
             guard let wch = self.writeChar, let nch = self.notifyChar else {
@@ -737,7 +745,7 @@ extension K10BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
         Task { @MainActor in
             if let error = error {
                 self.connectTimeoutTask?.cancel()
-                self.log("Failed to enable FFF3 notify: \(error.localizedDescription)")
+                self.log("Failed to enable notify: \(error.localizedDescription)")
                 self.state = .error(L10n.fmt("开启通知失败：%@", error.localizedDescription))
                 return
             }
