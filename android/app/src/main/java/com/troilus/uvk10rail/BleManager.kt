@@ -336,7 +336,8 @@ class BleManager(private val appContext: Context) {
             if (noResponse) {
                 val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     g.writeCharacteristic(
-                        ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                        ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                    ) == android.bluetooth.BluetoothStatusCodes.SUCCESS
                 } else {
                     @Suppress("DEPRECATION")
                     ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
