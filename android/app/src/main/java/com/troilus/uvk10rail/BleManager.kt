@@ -508,13 +508,9 @@ class BleManager(private val appContext: Context) {
     private suspend fun readConfigChar(ch: BluetoothGattCharacteristic): ByteArray? {
         val g = gatt ?: return null
         readAck = CompletableDeferred()
-        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.readCharacteristic(ch) == android.bluetooth.BluetoothStatusCodes.SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            g.readCharacteristic(ch)
-        }
-        if (!started) {
+        /* readCharacteristic returns Boolean on every API level; only the
+         * writeCharacteristic(char, byte[], type) overload returns int. */
+        if (!g.readCharacteristic(ch)) {
             readAck = null
             return null
         }
