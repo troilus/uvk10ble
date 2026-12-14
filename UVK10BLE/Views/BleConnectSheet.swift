@@ -22,6 +22,9 @@ struct BleConnectSheet: View {
                                 Text(L10n.fmt("固件：%@ · MTU %d B", ble.firmwareVersion.isEmpty ? L10n.tr("已连 · 正在握手…") : ble.firmwareVersion, ble.mtuSize))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                Text(ble.dialect.label)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                         Spacer()
@@ -105,7 +108,7 @@ struct BleConnectSheet: View {
                 } header: {
                     Text("协议与过滤")
                 } footer: {
-                    Text("通信仅使用标准蓝牙串口透传通道，自动忽略固件升级服务。")
+                    Text("通信仅使用标准蓝牙串口透传通道，自动忽略固件升级服务。\nK5V1 / K1 / K5V3 接 K 头蓝牙适配器（BF_Writer 等）时，电台 SERVICE → KENSPD 设为 9600；有线 K 头写频线为 38400。")
                 }
 
                 // 扫描列表
@@ -115,7 +118,7 @@ struct BleConnectSheet: View {
                             if case .scanning = ble.state {
                                 ProgressView()
                                     .padding(.trailing, 6)
-                                Text("正在搜索 UV-K10Pro / K8 设备…")
+                                Text("正在搜索 UV-K10Pro / K8 / K 头蓝牙适配器…")
                                     .foregroundStyle(.secondary)
                             } else {
                                 Text("点击右上角“扫描”查找附近电台（请确认电台蓝牙已开启）")

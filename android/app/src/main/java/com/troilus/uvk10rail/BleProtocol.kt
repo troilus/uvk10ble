@@ -136,6 +136,11 @@ object BleProtocol {
     class StreamParser {
         private val buffer = java.io.ByteArrayOutputStream()
 
+        /** Drop a half frame: a new connection must not inherit stale bytes. */
+        fun reset() {
+            buffer.reset()
+        }
+
         fun append(chunk: ByteArray): List<DecodedFrame> {
             buffer.write(chunk)
             val bytes = buffer.toByteArray()

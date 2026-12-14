@@ -248,6 +248,143 @@ enum K10Protocol {
         packFrame(cmd: cmdReboot)
     }
 
+    // MARK: - K-head BLE adapter (K5V1 / K1 / K5V3)
+
+    static let uartServiceUUID = "FF00"
+    static let uartWriteCharUUID = "FF02"
+    static let uartNotifyCharUUID = "FF01"
+
+    /// UV-K1/K5 V3 VCP framing, as carried by a BF_Writer-style K-head BLE
+    /// bridge.  The bridge is a transparent UART pipe, so these are the same
+    /// bytes the radio's K-head port sees (UvVcpProtocol.kt on Android).
+    enum K1Vcp {
+        static let cmdDevInfo: UInt16 = 0x0514
+        static let repDevInfo: UInt16 = 0x0515
+        static let cmdMonitor: UInt16 = 0x0740
+        static let repMonitor: UInt16 = 0x0741
+
+        private static let obfuscation: [UInt8] = [
+            0x16, 0x6C, 0x14, 0xE6, 0x2E, 0x91, 0x0D, 0x40,
+            0x21, 0x35, 0xD5, 0x40, 0x13, 0x03, 0xE9, 0x80
+        ]
+
+        /// CRC-16/0x1021, init 0 (the K1 firmware's CRC_Calculate()).
+        static func crc16(_ data: Data) -> UInt16 {
+            var crc: UInt16 = 0
+            for b in data {
+                crc ^= UInt16(b) << 8
+                for _ in 0..<8 {
+                    crc = (crc & 0x8000) != 0
+                        ? ((crc << 1) ^ 0x1021)
+                        : (crc << 1)
+                }
+            }
+            return crc
+        }
+
+        static func pack(cmd: UInt16, body: Data = Data()) -> Data {
+            let payloadLen = 4 + body.count
+            let msgLen = payloadLen + (payloadLen & 1)
+            var out = Data(capacity: 8 + msgLen)
+            out.append(contentsOf: [0xAB, 0xCD])
+            out.appendLE(UInt16(msgLen))
+            out.appendLE(cmd)
+            out.appendLE(UInt16(body.count))
+            out.append(body)
+            if msgLen > payloadLen { out.append(0) }
+            out.appendLE(crc16(out.subdata(in: 4..<(4 + msgLen))))
+            out.append(contentsOf: [0xDC, 0xBA])
+            for i in 0..<(msgLen + 2) {
+                out[4 + i] = out[4 + i] ^ obfuscation[i % 16]
+            }
+            return out
+        }
+
+        static func makeDevInfo(now: UInt32 = UInt32(Date().timeIntervalSince1970)) -> Data {
+            var body = Data()
+            body.appendLE(now)
+            return pack(cmd: cmdDevInfo, body: body)
+        }
+
+        static func makeMonitorPoll() -> Data {
+            pack(cmd: cmdMonitor)
+        }
+
+        /// First 16 bytes of a 0x0515 body, printable only.
+        static func versionOf(_ body: Data) -> String {
+            var text = ""
+            for i in 0..<Swift.min(16, body.count) {
+                let c = body[body.startIndex + i]
+                if c == 0 { break }
+                if c >= 0x20 && c <= 0x7E {
+                    text.append(Character(UnicodeScalar(c)))
+                }
+            }
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        /// Streaming reply parser.  Replies keep 0xFFFF in the CRC slot, so
+        /// the footer validates them (same as UvVcpProtocol.kt).
+        final class StreamParser {
+            private var buffer: [UInt8] = []
+
+            func reset() { buffer.removeAll(keepingCapacity: true) }
+
+            func append(_ chunk: Data) -> [K10Protocol.DecodedFrame] {
+                buffer.append(contentsOf: chunk)
+                var frames: [K10Protocol.DecodedFrame] = []
+                while true {
+                    guard let start = findHeader() else {
+                        if let last = buffer.last, last == 0xAB {
+                            buffer = [last]
+                        } else {
+                            buffer.removeAll(keepingCapacity: true)
+                        }
+                        break
+                    }
+                    if start > 0 { buffer.removeFirst(start) }
+                    guard buffer.count >= 4 else { break }
+                    let msgLen = Int(UInt16(buffer[2]) | (UInt16(buffer[3]) << 8))
+                    if msgLen < 4 || msgLen > 512 {
+                        buffer.removeFirst(2)
+                        continue
+                    }
+                    let total = 8 + msgLen
+                    guard buffer.count >= total else { break }
+                    if buffer[total - 2] != 0xDC || buffer[total - 1] != 0xBA {
+                        buffer.removeFirst(2)
+                        continue
+                    }
+                    var payload = [UInt8](buffer[4..<(4 + msgLen)])
+                    for i in 0..<payload.count {
+                        payload[i] ^= obfuscation[i % 16]
+                    }
+                    let cmd = UInt16(payload[0]) | (UInt16(payload[1]) << 8)
+                    let bodyLen = Int(UInt16(payload[2]) | (UInt16(payload[3]) << 8))
+                    let available = Swift.max(0, payload.count - 4)
+                    let body = Data(payload[4..<(4 + Swift.min(bodyLen, available))])
+                    frames.append(K10Protocol.DecodedFrame(
+                        cmd: cmd,
+                        declaredLength: UInt16(bodyLen),
+                        body: body,
+                        rawPayload: Data(payload)))
+                    buffer.removeFirst(total)
+                }
+                return frames
+            }
+
+            private func findHeader() -> Int? {
+                guard buffer.count >= 2 else { return nil }
+                for i in 0..<(buffer.count - 1) {
+                    if buffer[i] == 0xAB && buffer[i + 1] == 0xCD {
+                        return i
+                    }
+                }
+                return nil
+            }
+        }
+    }
+
     // MARK: - Helpers
     private static func toStockDDMM(_ absDeg: Double) -> UInt32 {
         let d = floor(absDeg)

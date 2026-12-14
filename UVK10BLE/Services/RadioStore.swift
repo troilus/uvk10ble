@@ -284,6 +284,12 @@ final class RadioStore: ObservableObject {
                 lonDeg: coord?.longitude,
                 altitudeMeters: coord != nil ? location.altitudeMeters : nil
             )
+            if ble.dialect == .k1Adapter {
+                /* K-head bridge: 0x0514 only carries the RTC.  K1/K5 has no
+                 * K10 flash layout, so skip every readFlash/APRS sync. */
+                statusBanner = L10n.fmt("已连接 K 头适配器 · %@", ble.firmwareVersion)
+                return
+            }
             if coord != nil {
                 didSyncGpsToRadio = true
                 lastGpsPushAt = Date()
@@ -327,6 +333,10 @@ final class RadioStore: ObservableObject {
             let coord = location.coordinate
             let alt = coord != nil ? location.altitudeMeters : nil
             _ = try await ble.handshake(latDeg: coord?.latitude, lonDeg: coord?.longitude, altitudeMeters: alt)
+            if ble.dialect == .k1Adapter {
+                statusBanner = L10n.tr("已同步时间（K 头适配器不支持 GPS 写入）")
+                return
+            }
             if coord != nil {
                 didSyncGpsToRadio = true
                 lastGpsPushAt = Date()
@@ -382,6 +392,7 @@ final class RadioStore: ObservableObject {
     /// 刷新电台当前 VFO A/B 与双守状态（原厂 BLE 实测不返回 0x02D1/0x02CF，留待 F4HWN 固件开启）
     func refreshTelemetryOnce(includeVfo: Bool = false, allowDuringHandshake: Bool = false, forceTelemetry: Bool = false) async {
         guard ble.state.isConnected, (allowDuringHandshake || !handshakeRunning) else { return }
+        if ble.dialect == .k1Adapter { return }
         if includeVfo {
             await readLiveVfoStates()
             lastTelemetryAt = Date()
@@ -391,6 +402,7 @@ final class RadioStore: ObservableObject {
     /// 打开电台页自动开启轮询（同步 A/B 频率与主副段状态），离开电台页自动停止
     func startAutoPolling() {
         guard !livePolling else { return }
+        if ble.dialect == .k1Adapter { return }
         livePolling = true
         pollTask?.cancel()
         pollTask = Task { [weak self] in
@@ -417,10 +429,15 @@ final class RadioStore: ObservableObject {
         railPollTask?.cancel()
         railPollTask = Task { [weak self] in
             while let self, !Task.isCancelled, self.railConnected {
+                let started = Date()
                 if self.ble.state.isConnected && !self.isBusy && !self.handshakeRunning {
                     await self.pollRailOnce()
                 }
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                /* K-head bridge: 200 ms like the Android/web session.  K10
+                 * keeps the 2 s catch-up cadence because 0x0744 is primary. */
+                let target = self.ble.dialect == .k1Adapter ? 0.2 : 2.0
+                let remain = max(0, target - Date().timeIntervalSince(started))
+                try? await Task.sleep(nanoseconds: UInt64(remain * 1_000_000_000))
             }
         }
     }

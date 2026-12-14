@@ -36,6 +36,30 @@
   会得到 U+FFFD，表现为「线路」栏空白。模拟器的 `mkframe.py` 也必须把 4-bit
   用 BCD 字母表 `0123456789*U -)(` 编码，不能用 `%X`（`A`–`F` 不是合法 BCD 字符）。
 
+## K 头 BLE 适配器（K5V1 / K1 / K5V3）
+
+- 适配器是 BLE ↔ K 头 UART 透明桥（BF_Writer 等），GATT 表：
+  服务 `0xFF00`，写 `0xFF02`（**write without response**），收 `0xFF01`
+  （**indicate**）。不是 K10 的 `0xFF12/FFF2/FFF3`。
+- 适配器后面就是电台的 K 头 UART，字节和 CH340 插上去完全一样，所以协议层
+  直接复用 `UvVcpProtocol`：`0x0514 → 0x0515`、200 ms `0x0740 → 0x0741`，
+  body 仍由 `BleProtocol.parseRailBody()` 解析。
+- `BleManager` 先找 `0xFF12`；没有就按特征 UUID 找 `FF02/FF01`，把方言标成
+  `K1_ADAPTER`。FF01 的 CCCD 必须写 `ENABLE_INDICATION_VALUE`（0x02 0x00），
+  写成 notify 的 0x01 0x00 会一条数据都收不到。
+- FF02 是 writeNR，**不能等 `onCharacteristicWrite`**；`writeRaw` 按特征属性
+  选择 NR 或带应答写入。K1 分支连上后 `requestMtu(185)`：一帧 0x0741 最大
+  152 B，MTU 23 要拆 8 个通知。
+- **K 头链路没有主动推送**：fusion 的 `UART_RailPushTick()` 在
+  `#if defined(ENABLE_USB)` 里且只往 VCP 发；适配器上收到的 0x0741 全是轮询
+  回复。App 按 200 ms 轮询，写完最多等 150 ms 回包，再补到 200 ms（9600 下
+  152 B 约 158 ms，不能盲写）。
+- 电台菜单 `SERVICE → KENSPD` 必须设为 **9600**（Baofeng 式 K 头蓝牙适配器）；
+  有线 K 头写频线是 **38400**。USB-C 直连 115200 不受 KENSPD 影响。
+- 0x0514 会关背光并把串口/TX 占用计时重置 6 秒，和有线 K 头一样，只发一次。
+- iOS 的 `K10Protocol.swift` 已加 `K1Vcp` 帧编解码，`K10BleManager` 有同样的
+  方言检测；iOS 端只做 RAIL 监视，不把 K1 当 K10 去读 Flash/APRS。
+
 ## USB Type-C / K 头（K1 / K5 V3 / K10 Pro）
 
 - 电台枚举为 CDC-ACM（虚拟串口），**115200 8N1**，VID `0x36B7` / PID `0xFFFF`；
@@ -44,7 +68,8 @@
 - **K 头写频线**：CH340 / CP210x / FTDI / PL2303，**38400 8N1**（`App/driver/uart.c`
   的 USART1 PA9/PA10）。App 用 `usb-serial-for-android:3.7.0`（JitPack）打开，
   按 VID 自动选路；`UsbRailLink.Kind` 区分 CDC 与 SERIAL，传输层在
-  `Pipe`/`CdcPipe`/`SerialPipe`，协议层一行不改。
+  `Pipe`/`CdcPipe`/`SerialPipe`，协议层一行不改。用 K 头线时电台
+  `SERVICE → KENSPD` 必须是 **38400**；接 K 头 BLE 适配器时改成 **9600**。
 - 两条链路共用：`0x0514` 握手、200 ms `0x0740` 轮询、`UvVcpProtocol` 解析。
   **固件的会话时间戳按端口存**，换端口（USB-C ↔ K 头）必须重新握手。
 - 帧（`UvVcpProtocol.kt`，照 K1 `App/app/uart.c` 和 tnc `js/vcp.js`）：

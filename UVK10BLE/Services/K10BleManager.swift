@@ -13,7 +13,7 @@ enum K10BleError: LocalizedError {
         switch self {
         case .bluetoothUnavailable: return L10n.tr("蓝牙未开启或未授权")
         case .notConnected: return L10n.tr("未连接 UV-K10 Pro")
-        case .missingCharacteristics: return L10n.tr("未找到 0xFF12 (FFF2/FFF3) 透传特征")
+        case .missingCharacteristics: return L10n.tr("未找到 0xFF12 (FFF2/FFF3) 或 0xFF00 (FF02/FF01) 透传特征")
         case .timeout(let cmd): return L10n.fmt("等待电台应答 0x%04X 超时", cmd)
         case .protectedRegion(let addr): return L10n.fmt("地址 0x%06X 属于保护区，禁止写入", addr)
         case .radioRejected(let msg): return L10n.fmt("电台拒绝操作：%@", msg)
@@ -24,7 +24,7 @@ enum K10BleError: LocalizedError {
         switch self {
         case .bluetoothUnavailable: return "Bluetooth unavailable or unauthorized"
         case .notConnected: return "Not connected to UV-K10 Pro"
-        case .missingCharacteristics: return "Missing 0xFF12 (FFF2/FFF3) characteristics"
+        case .missingCharacteristics: return "Missing 0xFF12 (FFF2/FFF3) or 0xFF00 (FF02/FF01) characteristics"
         case .timeout(let cmd): return String(format: "Timed out waiting for reply 0x%04X", cmd)
         case .protectedRegion(let addr): return String(format: "Write blocked for protected address 0x%06X", addr)
         case .radioRejected(let msg): return "Radio rejected: \(msg)"
@@ -37,6 +37,22 @@ struct DiscoveredK10Device: Identifiable, Equatable {
     let name: String
     let rssi: Int
     let lastSeen: Date
+}
+
+/// Which GATT dialect the active link speaks.  K10 Pro uses FF12; a K-head
+/// BLE bridge (BF_Writer etc.) uses FF00/FF02/FF01 and the K1 VCP dialect.
+enum BleDialect: Equatable {
+    case unknown
+    case k10Pro
+    case k1Adapter
+
+    var label: String {
+        switch self {
+        case .unknown: return "—"
+        case .k10Pro: return "K10 Pro · 0xFF12"
+        case .k1Adapter: return "K 头适配器 · 0xFF02/0xFF01"
+        }
+    }
 }
 
 enum K10FirmwareProfile: String, CaseIterable, Identifiable {
@@ -83,6 +99,8 @@ final class K10BleManager: NSObject, ObservableObject {
     @Published var discoveredDevices: [DiscoveredK10Device] = []
     @Published var firmwareVersion: String = ""
     @Published var mtuSize: Int = 20
+    @Published private(set) var dialect: BleDialect = .unknown
+    private let k1Parser = K10Protocol.K1Vcp.StreamParser()
     @Published var autoReconnect: Bool {
         didSet { UserDefaults.standard.set(autoReconnect, forKey: DefaultsKey.autoReconnect) }
     }
@@ -131,6 +149,8 @@ final class K10BleManager: NSObject, ObservableObject {
         !lastDeviceUUIDString.isEmpty
     }
 
+    var isK1Adapter: Bool { dialect == .k1Adapter }
+
     private func log(_ message: String) {
         let df = DateFormatter()
         df.dateFormat = "HH:mm:ss"
@@ -172,7 +192,7 @@ final class K10BleManager: NSObject, ObservableObject {
         state = .scanning
         // 扫描全部周边，按名称过滤 K10/K8（部分原厂模块广播不带 0xFF12 UUID）
         central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
-        log("Scanning for UV-K10 Pro BLE devices...")
+        log("Scanning for UV-K10 Pro / K-head BLE adapter devices...")
     }
 
     func stopScan() {
@@ -232,6 +252,9 @@ final class K10BleManager: NSObject, ObservableObject {
         stopScan()
         connectTimeoutTask?.cancel()
         reconnectTask?.cancel()
+        dialect = .unknown
+        parser.reset()
+        k1Parser.reset()
 
         if let old = activePeripheral, old.identifier != peripheral.identifier {
             central.cancelPeripheralConnection(old)
@@ -286,7 +309,9 @@ final class K10BleManager: NSObject, ObservableObject {
         writeChar = nil
         notifyChar = nil
         firmwareVersion = ""
+        dialect = .unknown
         parser.reset()
+        k1Parser.reset()
         if let w = pendingWaiter {
             pendingWaiter = nil
             w.continuation.resume(throwing: K10BleError.notConnected)
@@ -315,7 +340,10 @@ final class K10BleManager: NSObject, ObservableObject {
     }
 
     private func preferredWriteType(for ch: CBCharacteristic) -> CBCharacteristicWriteType {
-        // 原厂 UV-K10 Pro FFF2 特征默认要求带应答写入（Write With Response）
+        // K 头桥的 FF02 是 write-without-response；K10 的 FFF2 要带应答写入。
+        if dialect == .k1Adapter && ch.properties.contains(.writeWithoutResponse) {
+            return .withoutResponse
+        }
         if ch.properties.contains(.write) {
             return .withResponse
         }
@@ -374,6 +402,18 @@ final class K10BleManager: NSObject, ObservableObject {
     // MARK: - High-Level Stock Commands
 
     func handshake(latDeg: Double? = nil, lonDeg: Double? = nil, altitudeMeters: Double? = nil) async throws -> String {
+        if dialect == .k1Adapter {
+            /* K-head bridge: 0x0514 -> 0x0515 (16-byte version).  It only
+             * carries the timestamp; the K1 firmware has no phone GPS slot. */
+            let rep = try await sendCommand(
+                K10Protocol.K1Vcp.makeDevInfo(),
+                expectReply: K10Protocol.K1Vcp.repDevInfo,
+                timeoutSeconds: 3.5)
+            let fw = K10Protocol.K1Vcp.versionOf(rep.body)
+            firmwareVersion = fw.isEmpty ? "K1 / K5 V3" : fw
+            log("K1 adapter handshake OK (0x0514->0x0515), FW: \(firmwareVersion)")
+            return firmwareVersion
+        }
         let frame = K10Protocol.makeHandshake(session: sessionId, latDeg: latDeg, lonDeg: lonDeg, altitudeMeters: altitudeMeters)
         let rep = try await sendCommand(frame, expectReply: K10Protocol.repHandshake, timeoutSeconds: 3.5)
         let fw = rep.body.readCString(at: 0, maxLength: 16)
@@ -421,10 +461,16 @@ final class K10BleManager: NSObject, ObservableObject {
         throw lastError
     }
 
-    /// Poll the decoded-page ring once (fallback for pages missed by the
-    /// unsolicited 0x0744 push, e.g. before the BLE link was up).
+    /// Poll the decoded-page ring once.  On K10 this is a fallback for pages
+    /// missed by the 0x0744 push; on a K-head bridge it is the only path.
     func pollRailRecords() async throws -> K10Protocol.DecodedFrame {
-        try await sendCommand(K10Protocol.makeRailPoll(), expectReply: K10Protocol.repRailPoll, timeoutSeconds: 3.5)
+        if dialect == .k1Adapter {
+            return try await sendCommand(
+                K10Protocol.K1Vcp.makeMonitorPoll(),
+                expectReply: K10Protocol.K1Vcp.repMonitor,
+                timeoutSeconds: 0.8)
+        }
+        return try await sendCommand(K10Protocol.makeRailPoll(), expectReply: K10Protocol.repRailPoll, timeoutSeconds: 3.5)
     }
 
 
@@ -519,6 +565,21 @@ final class K10BleManager: NSObject, ObservableObject {
         let s = uuid.uuidString.uppercased()
         return s == K10Protocol.notifyCharUUID || s.hasPrefix("0000\(K10Protocol.notifyCharUUID)")
     }
+
+    private func isK1Service(_ uuid: CBUUID) -> Bool {
+        let s = uuid.uuidString.uppercased()
+        return s == K10Protocol.uartServiceUUID || s.hasPrefix("0000\(K10Protocol.uartServiceUUID)")
+    }
+
+    private func isK1WriteChar(_ uuid: CBUUID) -> Bool {
+        let s = uuid.uuidString.uppercased()
+        return s == K10Protocol.uartWriteCharUUID || s.hasPrefix("0000\(K10Protocol.uartWriteCharUUID)")
+    }
+
+    private func isK1NotifyChar(_ uuid: CBUUID) -> Bool {
+        let s = uuid.uuidString.uppercased()
+        return s == K10Protocol.uartNotifyCharUUID || s.hasPrefix("0000\(K10Protocol.uartNotifyCharUUID)")
+    }
 }
 
 // MARK: - CoreBluetooth Delegates
@@ -550,7 +611,8 @@ extension K10BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
             let isSavedUUID = (!self.lastDeviceUUIDString.isEmpty && peripheral.identifier.uuidString == self.lastDeviceUUIDString)
             let isSavedName = (!self.lastDeviceName.isEmpty && !name.isEmpty && name == self.lastDeviceName)
             let isK10 = upper.contains("K10") || upper.contains("K8_") || upper.contains("QUANSHENG") || isSavedUUID || isSavedName
-            guard isK10 || (self.showAllBleDevices && !name.isEmpty) else { return }
+            let isK1Adapter = upper.contains("BF_WRITER") || upper.contains("BF-WRITER") || upper.contains("WRITER")
+            guard isK10 || isK1Adapter || (self.showAllBleDevices && !name.isEmpty) else { return }
 
             self.peripherals[peripheral.identifier] = peripheral
             let displayName = name.isEmpty ? peripheral.identifier.uuidString.prefix(8).description : name
@@ -621,17 +683,22 @@ extension K10BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
             let uuidList = services.map { $0.uuid.uuidString }.joined(separator: ", ")
             self.log("Discovered services: \(uuidList)")
 
+            let hasK10 = services.contains { self.isTargetService($0.uuid) }
+            let hasK1 = services.contains { self.isK1Service($0.uuid) }
+            self.dialect = hasK10 ? .k10Pro : (hasK1 ? .k1Adapter : .unknown)
             var foundTarget = false
             for svc in services {
                 // 严禁触碰 PhyPlus OTA 服务 (5833FF01)
-                if self.isTargetService(svc.uuid) {
+                if self.isTargetService(svc.uuid) || self.isK1Service(svc.uuid) {
                     foundTarget = true
                     peripheral.discoverCharacteristics(nil, for: svc)
                 }
             }
             if !foundTarget {
                 self.connectTimeoutTask?.cancel()
-                self.state = .error(L10n.tr("未发现蓝牙透传服务"))
+                self.state = .error(L10n.tr("未发现 0xFF12 或 0xFF00 透传服务"))
+            } else {
+                self.log("BLE dialect: \(self.dialect.label)")
             }
         }
     }
@@ -645,23 +712,23 @@ extension K10BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
             }
             let chars = service.characteristics ?? []
             for ch in chars {
-                if self.isWriteChar(ch.uuid) {
+                if self.isWriteChar(ch.uuid) || self.isK1WriteChar(ch.uuid) {
                     self.writeChar = ch
-                } else if self.isNotifyChar(ch.uuid) {
+                } else if self.isNotifyChar(ch.uuid) || self.isK1NotifyChar(ch.uuid) {
                     self.notifyChar = ch
                 }
             }
             guard let wch = self.writeChar, let nch = self.notifyChar else {
                 self.connectTimeoutTask?.cancel()
                 let found = chars.map { $0.uuid.uuidString }.joined(separator: ", ")
-                self.log("0xFF12 missing FFF2/FFF3; found: \(found)")
+                self.log("Transport chars missing; found: \(found)")
                 self.state = .error(L10n.tr("未找到蓝牙透传特征"))
                 return
             }
 
             let wt = self.preferredWriteType(for: wch)
             self.mtuSize = max(20, peripheral.maximumWriteValueLength(for: wt))
-            self.log("Found FFF2(\(wt == .withResponse ? "WriteWithResp" : "WriteNoResp")) / FFF3, enabling notify...")
+            self.log("Found \(wch.uuid.uuidString)(\(wt == .withResponse ? "WriteWithResp" : "WriteNoResp")) / \(nch.uuid.uuidString), enabling notify...")
             peripheral.setNotifyValue(true, for: nch)
         }
     }
@@ -674,14 +741,14 @@ extension K10BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
                 self.state = .error(L10n.fmt("开启通知失败：%@", error.localizedDescription))
                 return
             }
-            guard self.isNotifyChar(characteristic.uuid) else { return }
+            guard self.isNotifyChar(characteristic.uuid) || self.isK1NotifyChar(characteristic.uuid) else { return }
             if characteristic.isNotifying {
                 self.connectTimeoutTask?.cancel()
                 self.connectTimeoutTask = nil
                 let name = peripheral.name ?? (self.lastDeviceName.isEmpty ? "UV-K10 Pro" : self.lastDeviceName)
                 self.saveLastDevice(uuid: peripheral.identifier, name: name)
                 self.state = .connected(name)
-                self.log("FFF3 notify ready, MTU=\(self.mtuSize) B, link active")
+                self.log("\(characteristic.uuid.uuidString) notify ready, MTU=\(self.mtuSize) B, link active")
             }
         }
     }
@@ -698,8 +765,10 @@ extension K10BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
         guard error == nil, let data = characteristic.value, !data.isEmpty else { return }
         Task { @MainActor in
             self.rxByteCount += data.count
-            let frames = self.parser.append(data)
-            if frames.isEmpty, self.pendingWaiter != nil {
+            let frames = self.dialect == .k1Adapter
+                ? self.k1Parser.append(data)
+                : self.parser.append(data)
+            if frames.isEmpty, self.pendingWaiter != nil, self.dialect != .k1Adapter {
                 let hex = data.prefix(24).map { String(format: "%02X", $0) }.joined(separator: " ")
                 self.log("RX raw (\(data.count) B, unparsed): \(hex)")
             }

@@ -73,7 +73,9 @@ struct RadioHomeTabView: View {
                     Text(store.ble.state.displayText)
                         .font(.headline)
                     Text(store.ble.state.isConnected
-                         ? L10n.fmt("原厂协议 · %@", store.ble.firmwareVersion.isEmpty ? "UV-K10 Pro" : store.ble.firmwareVersion)
+                         ? (store.ble.dialect == .k1Adapter
+                            ? L10n.fmt("K 头适配器 · %@", store.ble.firmwareVersion.isEmpty ? "K1 / K5 V3" : store.ble.firmwareVersion)
+                            : L10n.fmt("原厂协议 · %@", store.ble.firmwareVersion.isEmpty ? "UV-K10 Pro" : store.ble.firmwareVersion))
                          : L10n.tr("点击右侧按钮通过 BLE 连接电台"))
                         .font(.caption)
                         .foregroundStyle(.secondary)

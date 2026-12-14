@@ -36,12 +36,38 @@ import kotlin.coroutines.resumeWithException
 import java.util.Locale
 
 /**
- * BLE transport for UV-K10 Pro railway pages. Service 0xFF12, write 0xFFF2,
- * notify 0xFFF3. The 0x0744 unsolicited push arrives via notifications; the
- * 0x0740 poll is used as a catch-up fallback.
+ * BLE transport for the railway pages.
+ *
+ * Two dialects share this class and are detected from the GATT table:
+ *
+ *  - **K10 Pro** — service 0xFF12, write 0xFFF2, notify 0xFFF3, plain frames
+ *    (CRC-16/0x8408).  The 0x0744 unsolicited push arrives via notifications;
+ *    the 0x0740 poll is the catch-up fallback.
+ *  - **K-head BLE bridge** (BF_Writer etc.) — service 0xFF00, write 0xFF02
+ *    (write-without-response), indicate 0xFF01.  It is a transparent UART
+ *    bridge to the radio's K-head port, so it speaks the K1 VCP dialect
+ *    ([UvVcpProtocol]) at 200 ms.  The K-head UART never pushes: every 0x0741
+ *    is the reply to a poll.
  */
 @SuppressLint("MissingPermission")
 class BleManager(private val appContext: Context) {
+
+    /** Which dialect this link speaks.  Detected from the GATT table. */
+    enum class Dialect { UNKNOWN, K10_PRO, K1_ADAPTER }
+
+    @Volatile
+    var dialect: Dialect = Dialect.UNKNOWN
+        private set
+
+    /** Last frame of any kind; the K1 session re-handshakes when this goes quiet. */
+    @Volatile
+    var lastFrameMs: Long = 0L
+        private set
+
+    private val uartWriteUuid =
+        java.util.UUID.fromString("0000ff02-0000-1000-8000-00805f9b34fb")
+    private val uartNotifyUuid =
+        java.util.UUID.fromString("0000ff01-0000-1000-8000-00805f9b34fb")
 
     private val tag = "BleManager"
     private val bluetoothManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -52,6 +78,7 @@ class BleManager(private val appContext: Context) {
     private var writeChar: BluetoothGattCharacteristic? = null
     private var notifyChar: BluetoothGattCharacteristic? = null
     private val parser = BleProtocol.StreamParser()
+    private val k1Parser = UvVcpProtocol.StreamParser()
 
     private val _state = MutableStateFlow<BleState>(BleState.Disconnected)
     val state: StateFlow<BleState> = _state
@@ -122,6 +149,15 @@ class BleManager(private val appContext: Context) {
 
     fun connect(device: BluetoothDevice): Boolean {
         if (!hasPermissions()) return false
+        dialect = Dialect.UNKNOWN
+        lastFrameMs = 0L
+        mtu = 23
+        writeChar = null
+        notifyChar = null
+        writeAck?.complete(false)
+        writeAck = null
+        parser.reset()
+        k1Parser.reset()
         _state.value = BleState.Connecting
         connectDeferred = CompletableDeferred()
         gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -147,7 +183,14 @@ class BleManager(private val appContext: Context) {
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     _state.value = BleState.Disconnected
                     connectDeferred?.complete(false)
+                    writeAck?.complete(false)
+                    writeAck = null
                     notifyChar = null; writeChar = null
+                    dialect = Dialect.UNKNOWN
+                    lastFrameMs = 0L
+                    mtu = 23
+                    parser.reset()
+                    k1Parser.reset()
                 }
             }
         }
@@ -158,29 +201,69 @@ class BleManager(private val appContext: Context) {
                 connectDeferred?.complete(false)
                 return
             }
-            val service = g.getService(java.util.UUID.fromString(BleProtocol.SERVICE_UUID))
-            if (service == null) {
-                _state.value = BleState.Error("未找到 FF12 服务")
+            val k10 = g.getService(java.util.UUID.fromString(BleProtocol.SERVICE_UUID))
+            if (k10 != null) {
+                dialect = Dialect.K10_PRO
+                writeChar = k10.getCharacteristic(
+                    java.util.UUID.fromString(BleProtocol.WRITE_UUID))
+                notifyChar = k10.getCharacteristic(
+                    java.util.UUID.fromString(BleProtocol.NOTIFY_UUID))
+            } else {
+                /* BF_Writer / generic K-head bridge: FF02 (write NR) and FF01
+                 * (indicate) may live in FF00 or another service, so look for
+                 * the pair inside one service first, then anywhere. */
+                dialect = Dialect.K1_ADAPTER
+                for (s in g.services) {
+                    val w = s.getCharacteristic(uartWriteUuid)
+                    val n = s.getCharacteristic(uartNotifyUuid)
+                    if (w != null && n != null) {
+                        writeChar = w
+                        notifyChar = n
+                        break
+                    }
+                }
+                if (writeChar == null || notifyChar == null) {
+                    for (s in g.services) for (c in s.characteristics) {
+                        when (c.uuid) {
+                            uartWriteUuid -> writeChar = c
+                            uartNotifyUuid -> notifyChar = c
+                        }
+                    }
+                }
+            }
+            val w = writeChar
+            val n = notifyChar
+            if (w == null || n == null) {
+                _state.value = BleState.Error(
+                    "未找到 FF12（K10 Pro）或 FF02/FF01（K 头 BLE 适配器）")
                 connectDeferred?.complete(false)
                 return
             }
-            writeChar = service.getCharacteristic(java.util.UUID.fromString(BleProtocol.WRITE_UUID))
-            notifyChar = service.getCharacteristic(java.util.UUID.fromString(BleProtocol.NOTIFY_UUID))
-            if (writeChar == null || notifyChar == null) {
-                _state.value = BleState.Error("未找到 FFF2/FFF3 特征")
+            if (dialect == Dialect.K1_ADAPTER) {
+                /* One 0x0741 can be 152 B; at MTU 23 that is 8 notifications
+                 * per 200 ms poll.  Ask for a bigger MTU once. */
+                g.requestMtu(185)
+            }
+            @Suppress("DEPRECATION")
+            g.setCharacteristicNotification(n, true)
+            val cccd = n.getDescriptor(
+                java.util.UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
+            if (cccd == null) {
+                _state.value = BleState.Error("通知特征缺少 CCCD")
                 connectDeferred?.complete(false)
                 return
             }
             @Suppress("DEPRECATION")
-            g.setCharacteristicNotification(notifyChar, true)
-            val cccd = notifyChar!!.getDescriptor(
-                java.util.UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
-            cccd?.let {
-                @Suppress("DEPRECATION")
-                it.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                @Suppress("DEPRECATION")
-                g.writeDescriptor(it)
-            }
+            cccd.value = if ((n.properties and
+                    BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0)
+                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            else
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            @Suppress("DEPRECATION")
+            g.writeDescriptor(cccd)
+            RailDebug.note(
+                if (dialect == Dialect.K10_PRO) "BLE 方言：K10 Pro FF12"
+                else "BLE 方言：K 头适配器 FF02/FF01")
             _state.value = BleState.Connected
             connectDeferred?.complete(true)
         }
@@ -202,11 +285,28 @@ class BleManager(private val appContext: Context) {
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS) this@BleManager.mtu = mtu
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                this@BleManager.mtu = mtu
+                RailDebug.log("BLE", "MTU $mtu")
+            }
         }
     }
 
     private fun handleNotify(bytes: ByteArray) {
+        lastFrameMs = System.currentTimeMillis()
+        if (dialect == Dialect.K1_ADAPTER) {
+            /* 0x0741 arrives at 5 Hz and most bodies are empty; logging every
+             * frame would flush the 400-line debug ring in 80 s.  Let
+             * RailDebug.onBody log only bodies that carry a record. */
+            for (f in k1Parser.append(bytes)) {
+                if (!_frames.tryEmit(
+                        BleProtocol.DecodedFrame(f.cmd, f.body, f.body))) {
+                    RailDebug.log(
+                        "BLE", "帧缓冲已满，丢弃 0x%04X".format(Locale.US, f.cmd))
+                }
+            }
+            return
+        }
         for (f in parser.append(bytes)) {
             RailDebug.log(
                 "BLE",
@@ -222,19 +322,42 @@ class BleManager(private val appContext: Context) {
         val ch = writeChar ?: throw IllegalStateException("未连接")
         val g = gatt ?: throw IllegalStateException("未连接")
         val chunkSize = (mtu - 3).coerceAtLeast(20)
+        /* The K-head bridge's FF02 is write-without-response: waiting for
+         * onCharacteristicWrite would time out.  K10's FFF2 wants the ack. */
+        val noResponse =
+            (ch.properties and
+                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0 &&
+            (dialect == Dialect.K1_ADAPTER ||
+                (ch.properties and
+                    BluetoothGattCharacteristic.PROPERTY_WRITE) == 0)
         var offset = 0
         while (offset < bytes.size) {
             val chunk = bytes.copyOfRange(offset, kotlin.math.min(offset + chunkSize, bytes.size))
-            writeAck = CompletableDeferred()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                g.writeCharacteristic(ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            if (noResponse) {
+                val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    g.writeCharacteristic(
+                        ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                    @Suppress("DEPRECATION")
+                    ch.value = chunk
+                    @Suppress("DEPRECATION")
+                    g.writeCharacteristic(ch)
+                }
+                if (!ok) throw IllegalStateException("写入失败")
             } else {
-                @Suppress("DEPRECATION")
-                ch.value = chunk
-                @Suppress("DEPRECATION")
-                g.writeCharacteristic(ch)
+                writeAck = CompletableDeferred()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    g.writeCharacteristic(ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                } else {
+                    @Suppress("DEPRECATION")
+                    ch.value = chunk
+                    @Suppress("DEPRECATION")
+                    g.writeCharacteristic(ch)
+                }
+                if (writeAck?.await() != true) throw IllegalStateException("写入失败")
             }
-            if (writeAck?.await() != true) throw IllegalStateException("写入失败")
             offset += chunkSize
         }
     }
@@ -256,6 +379,14 @@ class BleManager(private val appContext: Context) {
     }
 
     suspend fun handshake(latDeg: Double? = null, lonDeg: Double? = null) {
+        if (dialect == Dialect.K1_ADAPTER) {
+            /* 0x0514 -> 0x0515 (16-byte version).  K1 CMD_0514 also turns the
+             * backlight off and holds the serial/TX lease for 6 s; that is the
+             * firmware's normal behaviour, same as the USB K-head path. */
+            k1Parser.reset()
+            writeRaw(UvVcpProtocol.makeDevInfo())
+            return
+        }
         writeRaw(BleProtocol.makeHandshake(latDeg = latDeg, lonDeg = lonDeg))
     }
 
@@ -263,11 +394,27 @@ class BleManager(private val appContext: Context) {
         BleProtocol.CMD_RAIL_POLL, BleProtocol.REP_RAIL_POLL
     )
 
+    /** K1 bridge: send a poll and let the frames flow consume the reply. */
+    suspend fun pollRailQuiet() {
+        if (dialect != Dialect.K1_ADAPTER) return
+        RailDebug.onPollSent()
+        writeRaw(UvVcpProtocol.makeMonitorPoll())
+    }
+
     fun disconnect() {
         stopScan()
         gatt?.disconnect()
         gatt?.close()
         gatt = null
+        writeAck?.complete(false)
+        writeAck = null
+        writeChar = null
+        notifyChar = null
+        dialect = Dialect.UNKNOWN
+        lastFrameMs = 0L
+        mtu = 23
+        parser.reset()
+        k1Parser.reset()
         _state.value = BleState.Disconnected
     }
 }

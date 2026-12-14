@@ -103,7 +103,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
@@ -139,6 +142,8 @@ private data class RailField(val key: String, val value: String)
 private data class MapCenter(val lat: Double, val lon: Double, val seq: Int)
 
 private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+/** Card header / long-press dialog: the date matters when the list spans days. */
+private val cardTimeFormat = SimpleDateFormat("yyyy/MM/dd HH:mm:ss", Locale.getDefault())
 
 private const val KEY_LAST_UPDATE_CHECK = "update_last_check"
 private const val KEY_PROMPTED_UPDATE = "update_prompted_code"
@@ -414,14 +419,27 @@ class MainActivity : ComponentActivity() {
     private fun collectFlows() {
         lifecycleScope.launch {
             ble.frames.collect { f ->
-                if (f.cmd == BleProtocol.IND_RAIL_PUSH ||
-                    f.cmd == BleProtocol.REP_RAIL_POLL
-                ) {
-                    repo.ingest(
-                        BleProtocol.parseRailBody(f.body),
-                        transport = if (f.cmd == BleProtocol.IND_RAIL_PUSH) "BLE推" else "BLE轮",
-                        cmd = f.cmd,
-                        push = f.cmd == BleProtocol.IND_RAIL_PUSH
+                when (f.cmd) {
+                    BleProtocol.IND_RAIL_PUSH, BleProtocol.REP_RAIL_POLL -> {
+                        repo.ingest(
+                            BleProtocol.parseRailBody(f.body),
+                            transport = if (f.cmd == BleProtocol.IND_RAIL_PUSH) "BLE推" else "BLE轮",
+                            cmd = f.cmd,
+                            push = f.cmd == BleProtocol.IND_RAIL_PUSH
+                        )
+                    }
+                    UvVcpProtocol.REP_DEV_INFO -> {
+                        /* K-head bridge: 0x0515 carries the K1/K5 version. */
+                        val v = UvVcpProtocol.versionOf(f.body)
+                        val s = linkState.value
+                        if (s is LinkState.Connected && s.transport == Transport.BLE) {
+                            linkState.value = s.copy(version = v)
+                        }
+                        RailDebug.log("BLE", "← 0x0515 ${f.body.size}B “$v”")
+                    }
+                    else -> RailDebug.log(
+                        "BLE",
+                        "← 未处理命令 0x%04X ${f.body.size}B".format(Locale.US, f.cmd)
                     )
                 }
             }
@@ -610,17 +628,21 @@ class MainActivity : ComponentActivity() {
             }
             when (result) {
                 is BleManager.BleState.Connected -> {
-                    try { ble.handshake() } catch (_: Exception) { }
-                    linkState.value = LinkState.Connected(Transport.BLE, name)
-                    while (activeTransport.value == Transport.BLE &&
-                        ble.state.value is BleManager.BleState.Connected
-                    ) {
-                        delay(2000)
-                        try { ble.pollRail() } catch (_: Exception) { }
-                    }
-                    if (activeTransport.value == Transport.BLE) {
-                        activeTransport.value = null
-                        linkState.value = LinkState.Disconnected
+                    if (ble.dialect == BleManager.Dialect.K1_ADAPTER) {
+                        runK1BleSession(name)
+                    } else {
+                        try { ble.handshake() } catch (_: Exception) { }
+                        linkState.value = LinkState.Connected(Transport.BLE, name)
+                        while (activeTransport.value == Transport.BLE &&
+                            ble.state.value is BleManager.BleState.Connected
+                        ) {
+                            delay(2000)
+                            try { ble.pollRail() } catch (_: Exception) { }
+                        }
+                        if (activeTransport.value == Transport.BLE) {
+                            activeTransport.value = null
+                            linkState.value = LinkState.Disconnected
+                        }
                     }
                 }
                 is BleManager.BleState.Error -> {
@@ -632,6 +654,57 @@ class MainActivity : ComponentActivity() {
                     activeTransport.value = null
                 }
             }
+        }
+    }
+
+    /** K-head BLE bridge session: 0x0514 once, then a 200 ms 0x0740 poll.
+     *  The K-head UART never pushes, so every 0x0741 is a poll reply. */
+    private suspend fun CoroutineScope.runK1BleSession(name: String) {
+        linkState.value = LinkState.Connected(Transport.BLE, "$name · K 头适配器")
+        /* Subscribe before writing: frames is a SharedFlow with no replay. */
+        val firstFrame = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeoutOrNull(4000) {
+                ble.frames.first {
+                    it.cmd == UvVcpProtocol.REP_DEV_INFO ||
+                        it.cmd == BleProtocol.REP_RAIL_POLL ||
+                        it.cmd == BleProtocol.IND_RAIL_PUSH
+                }
+            }
+        }
+        try { ble.handshake() } catch (_: Exception) { }
+        if (firstFrame.await() == null) {
+            linkState.value = LinkState.Error(
+                "K 头适配器无回复：确认电台 KENSPD 已设为 9600，适配器已插好")
+            activeTransport.value = null
+            ble.disconnect()
+            return
+        }
+        var lastHandshake = System.currentTimeMillis()
+        while (activeTransport.value == Transport.BLE &&
+            ble.state.value is BleManager.BleState.Connected
+        ) {
+            val before = ble.lastFrameMs
+            val cycleStart = System.currentTimeMillis()
+            try { ble.pollRailQuiet() } catch (_: Exception) { }
+            /* Wait up to 150 ms for this poll's reply, then pad the cycle to
+             * 200 ms: at 9600 baud a 152 B reply takes ~158 ms, so a blind
+             * 200 ms write would overlap the previous transmission. */
+            val deadline = cycleStart + 150
+            while (System.currentTimeMillis() < deadline && ble.lastFrameMs == before) {
+                delay(10)
+            }
+            val now = System.currentTimeMillis()
+            if (now - ble.lastFrameMs > 2000 && now - lastHandshake > 3000) {
+                try { ble.handshake() } catch (_: Exception) { }
+                lastHandshake = now
+                RailDebug.log("BLE", "→ 0x0514 重新握手（2 s 无回包）")
+            }
+            val spent = System.currentTimeMillis() - cycleStart
+            if (spent < 200) delay(200 - spent)
+        }
+        if (activeTransport.value == Transport.BLE) {
+            activeTransport.value = null
+            linkState.value = LinkState.Disconnected
         }
     }
 
@@ -843,7 +916,7 @@ private fun RailScreen(
             text = {
                 Text(
                     "${action.displayTrain} · " +
-                        timeFormat.format(Date(action.timeMs)) +
+                        cardTimeFormat.format(Date(action.timeMs)) +
                         (if (action.favorite) "\n已收藏" else "")
                 )
             },
@@ -1291,7 +1364,7 @@ private fun RailCard(
                 }
                 Spacer(Modifier.weight(1f))
                 Text(
-                    timeFormat.format(Date(rec.timeMs)),
+                    cardTimeFormat.format(Date(rec.timeMs)),
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.outline
@@ -1634,14 +1707,17 @@ private fun SettingsSub(
         }
         item {
             ConnectionCard(
-                "蓝牙", "BLE 0xFF12 · K10 Pro",
+                "蓝牙",
+                "BLE 0xFF12 · K10 Pro\n" +
+                    "K5V1、K1、K5V3 接蓝牙写频器，需要 KENSPD 改为 9600",
                 linkState, Transport.BLE, onOpenBle, onDisconnect
             )
         }
         item {
             ConnectionCard(
                 "USB / K 头写频线",
-                "Type-C 直连 115200 · K 头线 38400（CH340 / CP210x / FTDI / PL2303）",
+                "Type-C 直连 115200 · K 头线 38400（CH340 / CP210x / FTDI / PL2303）\n" +
+                    "用 K 头线时 KENSPD 设为 38400；USB-C 直连不受影响",
                 linkState, Transport.USB, onOpenUsb, onDisconnect
             )
         }
@@ -2070,7 +2146,10 @@ private fun SettingsSub(
                     Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("LBJ固件伴侣 0.0.9", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "LBJ固件伴侣 ${BuildConfig.VERSION_NAME}",
+                        fontWeight = FontWeight.SemiBold
+                    )
                     Text(
                         "K1 / K5 V3 可走 USB Type-C 直连或 K 头写频线；K10 Pro 可走蓝牙或 USB。",
                         fontSize = 12.sp,
