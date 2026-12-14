@@ -84,6 +84,8 @@ class BleManager(private val appContext: Context) {
     private var writeChar: BluetoothGattCharacteristic? = null
     private var notifyChar: BluetoothGattCharacteristic? = null
     private var configChar: BluetoothGattCharacteristic? = null
+    private val cccdUuid =
+        java.util.UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     private val parser = BleProtocol.StreamParser()
     private val k1Parser = UvVcpProtocol.StreamParser()
 
@@ -98,6 +100,8 @@ class BleManager(private val appContext: Context) {
 
     private var connectDeferred: CompletableDeferred<Boolean>? = null
     private var writeAck: CompletableDeferred<Boolean>? = null
+    private var descriptorAck: CompletableDeferred<Boolean>? = null
+    private var readAck: CompletableDeferred<ByteArray?>? = null
     private var mtu = 23
     private var scanCallback: ScanCallback? = null
 
@@ -164,6 +168,10 @@ class BleManager(private val appContext: Context) {
         configChar = null
         writeAck?.complete(false)
         writeAck = null
+        descriptorAck?.complete(false)
+        descriptorAck = null
+        readAck?.complete(null)
+        readAck = null
         parser.reset()
         k1Parser.reset()
         _state.value = BleState.Connecting
@@ -193,6 +201,10 @@ class BleManager(private val appContext: Context) {
                     connectDeferred?.complete(false)
                     writeAck?.complete(false)
                     writeAck = null
+                    descriptorAck?.complete(false)
+                    descriptorAck = null
+                    readAck?.complete(null)
+                    readAck = null
                     notifyChar = null; writeChar = null
                     configChar = null
                     dialect = Dialect.UNKNOWN
@@ -265,8 +277,7 @@ class BleManager(private val appContext: Context) {
             }
             @Suppress("DEPRECATION")
             g.setCharacteristicNotification(n, true)
-            val cccd = n.getDescriptor(
-                java.util.UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
+            val cccd = n.getDescriptor(cccdUuid)
             if (cccd == null) {
                 _state.value = BleState.Error("通知特征缺少 CCCD")
                 connectDeferred?.complete(false)
@@ -278,13 +289,36 @@ class BleManager(private val appContext: Context) {
                 BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
             else
                 BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            descriptorAck = CompletableDeferred()
             @Suppress("DEPRECATION")
-            g.writeDescriptor(cccd)
-            RailDebug.note(
-                if (dialect == Dialect.K10_PRO) "BLE 方言：K10 Pro FF12"
-                else "BLE 方言：K 头适配器 FF02/FF01")
-            _state.value = BleState.Connected
-            connectDeferred?.complete(true)
+            if (!g.writeDescriptor(cccd)) {
+                descriptorAck = null
+                _state.value = BleState.Error("开启通知失败（GATT 忙）")
+                connectDeferred?.complete(false)
+                return
+            }
+            /* Connected is set in onDescriptorWrite: the MTU/CCCD operations
+             * must finish before the K1 session writes AE10, otherwise
+             * writeCharacteristic returns ERROR_GATT_WRITE_REQUEST_BUSY. */
+        }
+
+        override fun onDescriptorWrite(
+            g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int
+        ) {
+            if (descriptor.uuid != cccdUuid) return
+            val ok = status == BluetoothGatt.GATT_SUCCESS
+            descriptorAck?.complete(ok)
+            descriptorAck = null
+            if (ok) {
+                RailDebug.note(
+                    if (dialect == Dialect.K10_PRO) "BLE 方言：K10 Pro FF12"
+                    else "BLE 方言：K 头适配器 FF02/FF01")
+                _state.value = BleState.Connected
+                connectDeferred?.complete(true)
+            } else {
+                _state.value = BleState.Error("开启通知失败 (status=$status)")
+                connectDeferred?.complete(false)
+            }
         }
 
         override fun onCharacteristicChanged(
@@ -300,7 +334,29 @@ class BleManager(private val appContext: Context) {
         override fun onCharacteristicWrite(
             g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int
         ) {
+            if (characteristic.uuid == uartConfigUuid) {
+                RailDebug.log("BLE", "AE10 写入 status=$status")
+            }
             writeAck?.complete(status == BluetoothGatt.GATT_SUCCESS)
+        }
+
+        override fun onCharacteristicRead(
+            g: BluetoothGatt, characteristic: BluetoothGattCharacteristic,
+            value: ByteArray, status: Int
+        ) {
+            readAck?.complete(
+                if (status == BluetoothGatt.GATT_SUCCESS) value else null)
+            readAck = null
+        }
+
+        @Deprecated("Deprecated on older Android")
+        override fun onCharacteristicRead(
+            g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int
+        ) {
+            @Suppress("DEPRECATION")
+            readAck?.complete(
+                if (status == BluetoothGatt.GATT_SUCCESS) characteristic.value else null)
+            readAck = null
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
@@ -401,29 +457,80 @@ class BleManager(private val appContext: Context) {
     /**
      * BF_Writer-style K-head bridges ship with their UART baud register
      * (0xAE10, u32 LE Hz) at 0; until it is written the bridge forwards
-     * nothing and the radio never answers.  The vendor app writes 9600 on
-     * every connection, so do the same before the first 0x0514.
+     * nothing.  The register survives power-off, so read it first and skip
+     * the write when it is already 9600.  Returns false only when a write was
+     * needed and every attempt failed; the caller still tries the handshake
+     * because a previous connection may have left the bridge at 9600.
      */
-    suspend fun prepareK1Link() {
-        if (dialect != Dialect.K1_ADAPTER) return
-        val ch = configChar ?: return
-        val g = gatt ?: throw IllegalStateException("未连接")
-        val value = byteArrayOf(0x80.toByte(), 0x25, 0x00, 0x00) // 9600 u32 LE
+    suspend fun prepareK1Link(): Boolean {
+        if (dialect != Dialect.K1_ADAPTER) return true
+        val ch = configChar ?: return true
+        if (is9600(readConfigChar(ch))) {
+            RailDebug.log("BLE", "AE10 已是 9600，跳过写入")
+            return true
+        }
+        val ok = writeConfigChar(ch)
+        if (ok) {
+            RailDebug.log("BLE", "AE10 = 9600（K 头模块串口）")
+            /* Give the bridge a moment to apply the new UART rate. */
+            delay(150)
+        } else {
+            RailDebug.log("BLE", "AE10 写入失败，继续尝试握手")
+        }
+        return ok
+    }
+
+    private fun is9600(value: ByteArray?): Boolean =
+        value != null && value.size >= 4 &&
+            value[0] == 0x80.toByte() && value[1] == 0x25.toByte() &&
+            value[2] == 0x00.toByte() && value[3] == 0x00.toByte()
+
+    private suspend fun readConfigChar(ch: BluetoothGattCharacteristic): ByteArray? {
+        val g = gatt ?: return null
+        readAck = CompletableDeferred()
+        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.readCharacteristic(ch) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            g.readCharacteristic(ch)
+        }
+        if (!started) {
+            readAck = null
+            return null
+        }
+        val value = withTimeoutOrNull(1500) { readAck?.await() }
+        readAck = null
+        return value
+    }
+
+    private suspend fun writeConfigChar(ch: BluetoothGattCharacteristic): Boolean {
+        val g = gatt ?: return false
         val canWrite =
             (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
         val canWriteNr = (ch.properties and
                 BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
         if (!canWrite && !canWriteNr) {
             RailDebug.log("BLE", "AE10 不可写，跳过模块波特率")
-            return
+            return false
         }
-        if (canWrite) {
-            writeAck = CompletableDeferred()
+        val value = byteArrayOf(0x80.toByte(), 0x25, 0x00, 0x00) // 9600 u32 LE
+        for (attempt in 0 until 3) {
+            /* Prefer write-with-response; retry with NR if the bridge rejects
+             * it or only advertises NR. */
+            val useResponse = canWrite && (attempt == 0 || !canWriteNr)
+            writeAck = if (useResponse) CompletableDeferred() else null
             val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 g.writeCharacteristic(
-                    ch, value, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    ch, value,
+                    if (useResponse) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                 ) == android.bluetooth.BluetoothStatusCodes.SUCCESS
             } else {
+                @Suppress("DEPRECATION")
+                ch.writeType = if (useResponse)
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                else
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                 @Suppress("DEPRECATION")
                 ch.value = value
                 @Suppress("DEPRECATION")
@@ -431,30 +538,18 @@ class BleManager(private val appContext: Context) {
             }
             if (!started) {
                 writeAck = null
-                throw IllegalStateException("AE10 写入失败")
+                delay(200)
+                continue
             }
-            val ack = withTimeoutOrNull(2000) { writeAck?.await() }
+            if (!useResponse) return true
+            val ack = withTimeoutOrNull(1500) { writeAck?.await() }
             writeAck = null
-            if (ack == false) throw IllegalStateException("AE10 写入失败")
-            if (ack == null) RailDebug.log("BLE", "AE10 写入未回执，继续")
-        } else {
-            val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                g.writeCharacteristic(
-                    ch, value, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                ) == android.bluetooth.BluetoothStatusCodes.SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                @Suppress("DEPRECATION")
-                ch.value = value
-                @Suppress("DEPRECATION")
-                g.writeCharacteristic(ch)
-            }
-            if (!started) throw IllegalStateException("AE10 写入失败")
+            if (ack == true) return true
+            if (ack == null) return true /* accepted, no callback */
+            /* ack == false: try the other write type on the next attempt. */
+            delay(200)
         }
-        RailDebug.log("BLE", "AE10 = 9600（K 头模块串口）")
-        /* Give the bridge a moment to apply the new UART rate. */
-        delay(150)
+        return false
     }
 
     suspend fun handshake(latDeg: Double? = null, lonDeg: Double? = null) {
@@ -487,6 +582,10 @@ class BleManager(private val appContext: Context) {
         gatt = null
         writeAck?.complete(false)
         writeAck = null
+        descriptorAck?.complete(false)
+        descriptorAck = null
+        readAck?.complete(null)
+        readAck = null
         writeChar = null
         notifyChar = null
         configChar = null

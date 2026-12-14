@@ -52,9 +52,12 @@
   152 B，MTU 23 要拆 8 个通知。
 - **FF00 里还有 `0xAE10`（模块 UART 波特率，u32 LE Hz）和 `0xAE01/0xAE02`
   （BLE 级回环）**。BF_Writer 上电时 AE10 不是 9600；在写 `80 25 00 00`
-  （9600）之前，桥**不转发任何字节**，电台永远不应答。App 在 0x0514 前自动
-  写 AE10（`BleManager.prepareK1Link()`），写完等 150 ms。AE10 只能当配置口，
+  （9600）之前，桥**不转发任何字节**，电台永远不应答。App 在 0x0514 前先读
+  AE10，已是 9600 就跳过，否则写 9600 并等 150 ms。AE10 只能当配置口，
   AE01/AE02 只能当回环，都不能选作数据通道。
+- **Android 必须等 CCCD 的 `onDescriptorWrite` 成功后再置 `Connected`**：
+  `requestMtu` 和 `writeDescriptor` 还在队列里时写 AE10，`writeCharacteristic`
+  会返回 `ERROR_GATT_WRITE_REQUEST_BUSY`，表现为“AE10 写入失败”。
 - **K 头链路没有主动推送**：fusion 的 `UART_RailPushTick()` 在
   `#if defined(ENABLE_USB)` 里且只往 VCP 发；适配器上收到的 0x0741 全是轮询
   回复。App 按 200 ms 轮询，写完最多等 150 ms 回包，再补到 200 ms（9600 下

@@ -661,7 +661,16 @@ class MainActivity : ComponentActivity() {
      *  The K-head UART never pushes, so every 0x0741 is a poll reply. */
     private suspend fun CoroutineScope.runK1BleSession(name: String) {
         linkState.value = LinkState.Connected(Transport.BLE, "$name · K 头适配器")
-        /* Subscribe before writing: frames is a SharedFlow with no replay. */
+        val ae10Ok = try {
+            /* Read AE10 first; the bridge may already be at 9600.  A failed
+             * write is not fatal: the handshake below proves whether the
+             * bridge forwards. */
+            ble.prepareK1Link()
+        } catch (_: Exception) {
+            false
+        }
+        if (!ae10Ok) RailDebug.log("BLE", "AE10 写入失败，继续尝试握手")
+        /* Subscribe after AE10 setup but before 0x0514: frames has no replay. */
         val firstFrame = async(start = CoroutineStart.UNDISPATCHED) {
             withTimeoutOrNull(4000) {
                 ble.frames.first {
@@ -671,21 +680,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        try {
-            /* BF_Writer ships with AE10 = 0; the bridge forwards nothing
-             * until the module UART is programmed to 9600. */
-            ble.prepareK1Link()
-        } catch (e: Exception) {
-            linkState.value = LinkState.Error(
-                "K 头适配器波特率写入失败：${e.message ?: "未知错误"}")
-            activeTransport.value = null
-            ble.disconnect()
-            return
-        }
         try { ble.handshake() } catch (_: Exception) { }
         if (firstFrame.await() == null) {
             linkState.value = LinkState.Error(
-                "K 头适配器无回复：确认电台 KENSPD 已设为 9600，适配器已插好")
+                if (!ae10Ok)
+                    "K 头适配器 AE10 写入失败且无回复：确认电台 KENSPD 为 9600，适配器已插好"
+                else
+                    "K 头适配器无回复：确认电台 KENSPD 已设为 9600，适配器已插好")
             activeTransport.value = null
             ble.disconnect()
             return

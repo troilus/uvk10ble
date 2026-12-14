@@ -408,6 +408,13 @@ final class K10BleManager: NSObject, ObservableObject {
     /// connection; the write is queued before the 0x0514 that follows.
     private func configureModuleBaud() async {
         guard let ch = configChar, let p = activePeripheral else { return }
+        /* The register survives power-off; skip the write when already 9600. */
+        if ch.properties.contains(.read),
+           let v = try? await p.readValue(for: ch),
+           v.count >= 4, v[0] == 0x80, v[1] == 0x25, v[2] == 0, v[3] == 0 {
+            log("K-head bridge AE10 already 9600; skip write")
+            return
+        }
         let canWrite = ch.properties.contains(.write)
         let canWriteNr = ch.properties.contains(.writeWithoutResponse)
         guard canWrite || canWriteNr else {
