@@ -45,11 +45,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.MyLocation
@@ -83,8 +87,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -182,6 +189,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var ble: BleManager
     private lateinit var usb: UsbRailLink
     private lateinit var repo: RailRepository
+    private lateinit var trainRepo: TrainRepository
     private lateinit var settings: SettingsStore
     private lateinit var location: LocationTracker
     private lateinit var usbManager: UsbManager
@@ -263,6 +271,7 @@ class MainActivity : ComponentActivity() {
         ble = BleManager(applicationContext)
         usb = UsbRailLink(applicationContext)
         repo = RailRepository(applicationContext)
+        trainRepo = TrainRepository(applicationContext)
         settings = SettingsStore(applicationContext)
         location = LocationTracker(applicationContext)
         notifyPermission.value = notifyPermissionGranted(this)
@@ -298,6 +307,7 @@ class MainActivity : ComponentActivity() {
 
                 RailScreen(
                     repo = repo,
+                    trainRepo = trainRepo,
                     linkState = link,
                     showRawOnly = showRawOnly,
                     railOverlay = railOverlay,
@@ -416,6 +426,7 @@ class MainActivity : ComponentActivity() {
         try { unregisterReceiver(usbReceiver) } catch (_: Exception) { }
         location.stop()
         usb.close()
+        trainRepo.close()
         ble.disconnect()
         super.onDestroy()
     }
@@ -797,6 +808,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun RailScreen(
     repo: RailRepository,
+    trainRepo: TrainRepository,
     linkState: LinkState,
     showRawOnly: Boolean,
     railOverlay: Boolean,
@@ -853,6 +865,10 @@ private fun RailScreen(
     /* Also hoisted: the list must come back to the same scroll position when
      * the user returns from the map/settings tab, not jump to the newest card. */
     val listState = rememberLazyListState()
+    val trainStatus by trainRepo.status.collectAsState()
+    val trainDataVersion = trainStatus.updatedAt
+    val expandedCards = remember { mutableStateMapOf<Int, Boolean>() }
+    val scope = rememberCoroutineScope()
 
     /* System notifications: the repository emits cards that just became fully
      * decoded; the notifier decides "new train only" vs "every report". */
@@ -1017,6 +1033,9 @@ private fun RailScreen(
                     onFlashed = { flashedSeq = it },
                     listState = listState,
                     userFix = userFix,
+                    trainRepo = trainRepo,
+                    trainDataVersion = trainDataVersion,
+                    expandedCards = expandedCards,
                     debugOpen = showDebug,
                     debug = debug,
                     onClearLog = { RailDebug.clear() },
@@ -1075,6 +1094,8 @@ private fun RailScreen(
                     onToggleNotify = onToggleNotify,
                     onToggleNotifyNewOnly = onToggleNotifyNewOnly,
                     onTestNotify = { notifier.test() },
+                    trainStatus = trainStatus,
+                    onUpdateTrainData = { scope.launch { trainRepo.update() } },
                     onLabelSize = onLabelSize,
                     onTextScale = onTextScale,
                     onCheckUpdate = onCheckUpdate,
@@ -1113,6 +1134,9 @@ private fun RailListSub(
     onFlashed: (Int) -> Unit,
     listState: LazyListState,
     userFix: LocationTracker.Fix?,
+    trainRepo: TrainRepository,
+    trainDataVersion: Long,
+    expandedCards: MutableMap<Int, Boolean>,
     debugOpen: Boolean,
     debug: RailDebug.Snapshot,
     onClearLog: () -> Unit,
@@ -1189,7 +1213,13 @@ private fun RailListSub(
                     items(visible, key = { it.id }) { r ->
                         RailCard(
                             r, onJumpToMap, onCardLongPress, userFix,
-                            flash = flashOn && r.seq == flashing
+                            flash = flashOn && r.seq == flashing,
+                            trainRepo = trainRepo,
+                            trainDataVersion = trainDataVersion,
+                            expanded = expandedCards[r.id] == true,
+                            onToggleExpand = {
+                                expandedCards[r.id] = !(expandedCards[r.id] ?: false)
+                            }
                         )
                     }
                 }
@@ -1317,8 +1347,18 @@ private fun RailCard(
     onJumpToMap: (RailRecord) -> Unit,
     onCardLongPress: (RailRecord) -> Unit,
     userFix: LocationTracker.Fix? = null,
-    flash: Boolean = false
+    flash: Boolean = false,
+    trainRepo: TrainRepository,
+    trainDataVersion: Long,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit
 ) {
+    val trainInfo by produceState<TrainInfo?>(
+        initialValue = null,
+        key1 = "${rec.id}|${rec.displayTrain}|$trainDataVersion"
+    ) {
+        value = withContext(Dispatchers.IO) { trainRepo.lookup(rec) }
+    }
     val isLbj = rec.kind == RailRecord.Kind.LBJ
     val located = isLbj && rec.latitude != null && rec.longitude != null
     /* Straight-line distance to the phone fix, shown above the raw block.  The
@@ -1497,8 +1537,209 @@ private fun RailCard(
                     )
                 }
             }
+            val info = trainInfo
+            if (info != null) {
+                Spacer(Modifier.height(6.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(Color(0xFFE3EAF3))
+                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleExpand() }
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (expanded) Icons.Filled.ExpandLess
+                        else Icons.Filled.ExpandMore,
+                        contentDescription = null,
+                        tint = Color(0xFF1565C0),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        if (expanded) "收起时刻/经由" else "展开时刻/经由",
+                        fontSize = 12.sp,
+                        color = Color(0xFF1565C0)
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "${info.from} → ${info.to}",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                }
+                if (expanded) {
+                    TrainDetailSection(info, rec)
+                }
+            }
         }
     }
+}
+
+@Composable
+private fun TrainDetailSection(info: TrainInfo, rec: RailRecord) {
+    val here = remember(info, "${rec.kind}|${rec.km}|${rec.kmPost}|${rec.sessKm}") {
+        currentStopIndex(info, rec)
+    }
+    Column(Modifier.fillMaxWidth().padding(top = 2.dp)) {
+        Text(
+            "${info.no} · ${info.from} → ${info.to}",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+        Text(
+            "全程 ${info.totalKm} km · ${info.stops.size} 站" +
+                (if (info.variants > 1) " · ${info.variants} 个运行区段" else ""),
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.outline
+        )
+        val meta = listOfNotNull(
+            info.model.takeIf { it.isNotEmpty() }?.let { "车型 $it" },
+            info.bureau.takeIf { it.isNotEmpty() }?.let { "担当 $it" },
+            info.eat.takeIf { it.isNotEmpty() }?.let { "餐车 $it" }
+        ).joinToString(" · ")
+        if (meta.isNotEmpty()) {
+            Text(
+                meta,
+                fontSize = 11.sp,
+                color = Color(0xFF1565C0),
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
+        if (info.desc.isNotEmpty()) {
+            Text(
+                info.desc,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.outline
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "#", Modifier.width(22.dp), fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.outline
+            )
+            Text(
+                "站", Modifier.weight(1.25f), fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.outline
+            )
+            Text(
+                "到 / 发", Modifier.width(88.dp), fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.outline
+            )
+            Text(
+                "km", Modifier.width(44.dp), fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.outline
+            )
+            Text(
+                "线路", Modifier.weight(1f), fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.outline
+            )
+        }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(Color(0xFFE3EAF3))
+        )
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 300.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
+            info.stops.forEachIndexed { i, s ->
+                val highlight = i == here
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(
+                            if (highlight) Color(0xFFFFF3E0) else Color.Transparent
+                        )
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "${i + 1}",
+                        Modifier.width(22.dp),
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                    Text(
+                        s.name,
+                        Modifier.weight(1.25f),
+                        fontSize = 11.sp,
+                        fontWeight = if (highlight) FontWeight.SemiBold
+                        else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "${fmtTrainMin(s.arr)} / ${fmtTrainMin(s.dep)}",
+                        Modifier.width(88.dp),
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        "${s.km}",
+                        Modifier.width(44.dp),
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                    Text(
+                        s.line.substringBefore('/').ifEmpty { "—" },
+                        Modifier.weight(1f),
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun fmtTrainMin(v: Int?): String {
+    if (v == null) return "—"
+    val day = v / 1440
+    val hh = (v % 1440) / 60
+    val mm = v % 60
+    return String.format(Locale.US, "%02d:%02d", hh, mm) +
+        (if (day > 0) "+$day" else "")
+}
+
+private fun currentStopIndex(info: TrainInfo, rec: RailRecord): Int {
+    val km = when (rec.kind) {
+        RailRecord.Kind.LBJ -> rec.shownKm.toDoubleOrNull()
+        RailRecord.Kind.TDCS -> parseKmPost(rec.kmPost)
+    } ?: return -1
+    var best = -1
+    var bestDist = Double.MAX_VALUE
+    info.stops.forEachIndexed { i, s ->
+        val d = kotlin.math.abs(s.km - km)
+        if (d < bestDist) {
+            bestDist = d
+            best = i
+        }
+    }
+    return if (bestDist <= 50.0) best else -1
+}
+
+private fun parseKmPost(s: String): Double? {
+    val m = Regex("K(\\d+)\\+(\\d+)").find(s) ?: return null
+    val km = m.groupValues[1].toDoubleOrNull() ?: return null
+    val meter = m.groupValues[2].toDoubleOrNull() ?: 0.0
+    return km + meter / 1000.0
 }
 
 @Composable
@@ -1684,6 +1925,8 @@ private fun SettingsSub(
     onToggleNotify: (Boolean) -> Unit,
     onToggleNotifyNewOnly: (Boolean) -> Unit,
     onTestNotify: () -> Unit,
+    trainStatus: TrainDataStatus,
+    onUpdateTrainData: () -> Unit,
     onLabelSize: (Float) -> Unit,
     onTextScale: (Float) -> Unit,
     onCheckUpdate: () -> Unit,
@@ -2127,6 +2370,74 @@ private fun SettingsSub(
                     color = MaterialTheme.colorScheme.outline,
                     modifier = Modifier.padding(start = 4.dp)
                 )
+            }
+        }
+        item { SectionTitle("车次/经由数据") }
+        item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("车次时刻与经由", fontWeight = FontWeight.SemiBold)
+                            if (trainStatus.version.isNotEmpty()) {
+                                Text(
+                                    "版本 ${trainStatus.version}" +
+                                        (if (trainStatus.built.isNotEmpty())
+                                            " · ${trainStatus.built}" else ""),
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                                Text(
+                                    "${trainStatus.trainCount} 个车次" +
+                                        (if (trainStatus.updatedAt > 0)
+                                            " · 更新于 " + SimpleDateFormat(
+                                                "yyyy/MM/dd HH:mm", Locale.getDefault()
+                                            ).format(Date(trainStatus.updatedAt))
+                                        else ""),
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                            } else {
+                                Text(
+                                    "尚未更新",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                            }
+                        }
+                        Button(
+                            onClick = onUpdateTrainData,
+                            enabled = !trainStatus.updating
+                        ) { Text(if (trainStatus.updating) "更新中…" else "更新") }
+                    }
+                    if (trainStatus.updating && trainStatus.progress.isNotEmpty()) {
+                        Text(
+                            trainStatus.progress,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.outline,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    }
+                    val err = trainStatus.error
+                    if (err != null) {
+                        Text(
+                            err,
+                            fontSize = 11.sp,
+                            color = Color(0xFFC62828),
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    }
+                    Text(
+                        "数据来自 cr.xanyi.eu.org；更新后卡片底部可展开时刻与经由。",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
             }
         }
         item { SectionTitle("关于") }
