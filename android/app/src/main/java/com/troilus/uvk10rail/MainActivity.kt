@@ -867,7 +867,7 @@ private fun RailScreen(
     val listState = rememberLazyListState()
     val trainStatus by trainRepo.status.collectAsState()
     val trainDataVersion = trainStatus.updatedAt
-    val expandedCards = remember { mutableStateMapOf<Int, Boolean>() }
+    val expandedCards = remember { mutableStateMapOf<String, Boolean>() }
     val scope = rememberCoroutineScope()
 
     /* System notifications: the repository emits cards that just became fully
@@ -1136,7 +1136,7 @@ private fun RailListSub(
     userFix: LocationTracker.Fix?,
     trainRepo: TrainRepository,
     trainDataVersion: Long,
-    expandedCards: MutableMap<Int, Boolean>,
+    expandedCards: MutableMap<String, Boolean>,
     debugOpen: Boolean,
     debug: RailDebug.Snapshot,
     onClearLog: () -> Unit,
