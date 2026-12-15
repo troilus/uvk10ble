@@ -51,19 +51,19 @@
   选择 NR 或带应答写入。K1 分支连上后 `requestMtu(185)`：一帧 0x0741 最大
   152 B，MTU 23 要拆 8 个通知。
 - **FF00 里还有 `0xAE10`（模块 UART 波特率，u32 LE Hz）和 `0xAE01/0xAE02`
-  （BLE 级回环）**。BF_Writer 上电时 AE10 不是 9600；在写 `80 25 00 00`
-  （9600）之前，桥**不转发任何字节**，电台永远不应答。App 在 0x0514 前先读
-  AE10，已是 9600 就跳过，否则写 9600 并等 150 ms。AE10 只能当配置口，
+  （BLE 级回环）**。BF_Writer 上电时 AE10 不是 38400；在写 `00 96 00 00`
+  （38400）之前，桥**不转发任何字节**，电台永远不应答。App 在 0x0514 前先读
+  AE10，已是 38400 就跳过，否则写 38400 并等 150 ms。AE10 只能当配置口，
   AE01/AE02 只能当回环，都不能选作数据通道。
 - **Android 必须等 CCCD 的 `onDescriptorWrite` 成功后再置 `Connected`**：
   `requestMtu` 和 `writeDescriptor` 还在队列里时写 AE10，`writeCharacteristic`
   会返回 `ERROR_GATT_WRITE_REQUEST_BUSY`，表现为“AE10 写入失败”。
 - **K 头链路没有主动推送**：fusion 的 `UART_RailPushTick()` 在
   `#if defined(ENABLE_USB)` 里且只往 VCP 发；适配器上收到的 0x0741 全是轮询
-  回复。App 按 200 ms 轮询，写完最多等 150 ms 回包，再补到 200 ms（9600 下
-  152 B 约 158 ms，不能盲写）。
-- 电台菜单 `SERVICE → KENSPD` 必须设为 **9600**（Baofeng 式 K 头蓝牙适配器）；
-  有线 K 头写频线是 **38400**。USB-C 直连 115200 不受 KENSPD 影响。
+  回复。App 按 200 ms 轮询，写完最多等 150 ms 回包，再补到 200 ms（38400 下
+  152 B 约 40 ms，9600 下 158 ms，不能盲写）。
+- 电台菜单 `SERVICE → KENSPD` 必须设为 **38400**（K 头蓝牙适配器和有线
+  K 头写频线一样）。USB-C 直连 115200 不受 KENSPD 影响。
 - 0x0514 会关背光并把串口/TX 占用计时重置 6 秒，和有线 K 头一样，只发一次。
 - iOS 的 `K10Protocol.swift` 已加 `K1Vcp` 帧编解码，`K10BleManager` 有同样的
   方言检测；iOS 端只做 RAIL 监视，不把 K1 当 K10 去读 Flash/APRS。
@@ -77,7 +77,7 @@
   的 USART1 PA9/PA10）。App 用 `usb-serial-for-android:3.7.0`（JitPack）打开，
   按 VID 自动选路；`UsbRailLink.Kind` 区分 CDC 与 SERIAL，传输层在
   `Pipe`/`CdcPipe`/`SerialPipe`，协议层一行不改。用 K 头线时电台
-  `SERVICE → KENSPD` 必须是 **38400**；接 K 头 BLE 适配器时改成 **9600**。
+  `SERVICE → KENSPD` 必须是 **38400**；接 K 头 BLE 适配器时同样是 **38400**。
 - 两条链路共用：`0x0514` 握手、200 ms `0x0740` 轮询、`UvVcpProtocol` 解析。
   **固件的会话时间戳按端口存**，换端口（USB-C ↔ K 头）必须重新握手。
 - 帧（`UvVcpProtocol.kt`，照 K1 `App/app/uart.c` 和 tnc `js/vcp.js`）：

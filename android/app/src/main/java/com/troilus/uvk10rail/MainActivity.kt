@@ -662,7 +662,7 @@ class MainActivity : ComponentActivity() {
     private suspend fun CoroutineScope.runK1BleSession(name: String) {
         linkState.value = LinkState.Connected(Transport.BLE, "$name · K 头适配器")
         val ae10Ok = try {
-            /* Read AE10 first; the bridge may already be at 9600.  A failed
+            /* Read AE10 first; the bridge may already be at 38400.  A failed
              * write is not fatal: the handshake below proves whether the
              * bridge forwards. */
             ble.prepareK1Link()
@@ -684,9 +684,9 @@ class MainActivity : ComponentActivity() {
         if (firstFrame.await() == null) {
             linkState.value = LinkState.Error(
                 if (!ae10Ok)
-                    "K 头适配器 AE10 写入失败且无回复：确认电台 KENSPD 为 9600，适配器已插好"
+                    "K 头适配器 AE10 写入失败且无回复：确认电台 KENSPD 为 38400，适配器已插好"
                 else
-                    "K 头适配器无回复：确认电台 KENSPD 已设为 9600，适配器已插好")
+                    "K 头适配器无回复：确认电台 KENSPD 已设为 38400，适配器已插好")
             activeTransport.value = null
             ble.disconnect()
             return
@@ -699,8 +699,8 @@ class MainActivity : ComponentActivity() {
             val cycleStart = System.currentTimeMillis()
             try { ble.pollRailQuiet() } catch (_: Exception) { }
             /* Wait up to 150 ms for this poll's reply, then pad the cycle to
-             * 200 ms: at 9600 baud a 152 B reply takes ~158 ms, so a blind
-             * 200 ms write would overlap the previous transmission. */
+             * 200 ms: at 38400 a 152 B reply takes ~40 ms (158 ms at 9600),
+             * so a blind 200 ms write could overlap the previous frame. */
             val deadline = cycleStart + 150
             while (System.currentTimeMillis() < deadline && ble.lastFrameMs == before) {
                 delay(10)
@@ -1721,7 +1721,7 @@ private fun SettingsSub(
             ConnectionCard(
                 "蓝牙",
                 "BLE 0xFF12 · K10 Pro\n" +
-                    "K5V1、K1、K5V3 接蓝牙写频器，需要 KENSPD 改为 9600",
+                    "K5V1、K1、K5V3 接蓝牙写频器，需要 KENSPD 改为 38400",
                 linkState, Transport.BLE, onOpenBle, onDisconnect
             )
         }

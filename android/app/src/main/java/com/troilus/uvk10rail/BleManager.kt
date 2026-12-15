@@ -478,20 +478,20 @@ class BleManager(private val appContext: Context) {
      * BF_Writer-style K-head bridges ship with their UART baud register
      * (0xAE10, u32 LE Hz) at 0; until it is written the bridge forwards
      * nothing.  The register survives power-off, so read it first and skip
-     * the write when it is already 9600.  Returns false only when a write was
+     * the write when it is already 38400.  Returns false only when a write was
      * needed and every attempt failed; the caller still tries the handshake
-     * because a previous connection may have left the bridge at 9600.
+     * because a previous connection may have left the bridge at 38400.
      */
     suspend fun prepareK1Link(): Boolean {
         if (dialect != Dialect.K1_ADAPTER) return true
         val ch = configChar ?: return true
-        if (is9600(readConfigChar(ch))) {
-            RailDebug.log("BLE", "AE10 已是 9600，跳过写入")
+        if (is38400(readConfigChar(ch))) {
+            RailDebug.log("BLE", "AE10 已是 38400，跳过写入")
             return true
         }
         val ok = writeConfigChar(ch)
         if (ok) {
-            RailDebug.log("BLE", "AE10 = 9600（K 头模块串口）")
+            RailDebug.log("BLE", "AE10 = 38400（K 头模块串口）")
             /* Give the bridge a moment to apply the new UART rate. */
             delay(150)
         } else {
@@ -500,9 +500,9 @@ class BleManager(private val appContext: Context) {
         return ok
     }
 
-    private fun is9600(value: ByteArray?): Boolean =
+    private fun is38400(value: ByteArray?): Boolean =
         value != null && value.size >= 4 &&
-            value[0] == 0x80.toByte() && value[1] == 0x25.toByte() &&
+            value[0] == 0x00.toByte() && value[1] == 0x96.toByte() &&
             value[2] == 0x00.toByte() && value[3] == 0x00.toByte()
 
     private suspend fun readConfigChar(ch: BluetoothGattCharacteristic): ByteArray? {
@@ -529,7 +529,7 @@ class BleManager(private val appContext: Context) {
             RailDebug.log("BLE", "AE10 不可写，跳过模块波特率")
             return false
         }
-        val value = byteArrayOf(0x80.toByte(), 0x25, 0x00, 0x00) // 9600 u32 LE
+        val value = byteArrayOf(0x00, 0x96.toByte(), 0x00, 0x00) // 38400 u32 LE
         for (attempt in 0 until 3) {
             /* Prefer write-with-response; retry with NR if the bridge rejects
              * it or only advertises NR. */

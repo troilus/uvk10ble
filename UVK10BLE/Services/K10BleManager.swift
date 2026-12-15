@@ -404,15 +404,15 @@ final class K10BleManager: NSObject, ObservableObject {
     // MARK: - High-Level Stock Commands
 
     /// BF_Writer ships with AE10 = 0; until the module UART is programmed to
-    /// 9600 the bridge forwards nothing.  The vendor app writes it on every
+    /// 38400 the bridge forwards nothing.  The vendor app writes it on every
     /// connection; the write is queued before the 0x0514 that follows.
     private func configureModuleBaud() async {
         guard let ch = configChar, let p = activePeripheral else { return }
-        /* The register survives power-off; skip the write when already 9600. */
+        /* The register survives power-off; skip the write when already 38400. */
         if ch.properties.contains(.read),
            let v = try? await p.readValue(for: ch),
-           v.count >= 4, v[0] == 0x80, v[1] == 0x25, v[2] == 0, v[3] == 0 {
-            log("K-head bridge AE10 already 9600; skip write")
+           v.count >= 4, v[0] == 0x00, v[1] == 0x96, v[2] == 0, v[3] == 0 {
+            log("K-head bridge AE10 already 38400; skip write")
             return
         }
         let canWrite = ch.properties.contains(.write)
@@ -421,10 +421,10 @@ final class K10BleManager: NSObject, ObservableObject {
             log("AE10 not writable; module baud left unchanged")
             return
         }
-        let value = Data([0x80, 0x25, 0x00, 0x00]) // 9600 u32 LE
+        let value = Data([0x00, 0x96, 0x00, 0x00]) // 38400 u32 LE
         let type: CBCharacteristicWriteType = canWrite ? .withResponse : .withoutResponse
         p.writeValue(value, for: ch, type: type)
-        log("K-head bridge AE10 = 9600 (module UART)")
+        log("K-head bridge AE10 = 38400 (module UART)")
         try? await Task.sleep(nanoseconds: 150_000_000)
     }
 
