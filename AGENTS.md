@@ -62,8 +62,8 @@
   `#if defined(ENABLE_USB)` 里且只往 VCP 发；适配器上收到的 0x0741 全是轮询
   回复。App 按 200 ms 轮询，写完最多等 150 ms 回包，再补到 200 ms（38400 下
   152 B 约 40 ms，9600 下 158 ms，不能盲写）。
-- 电台菜单 `SERVICE → KENSPD` 保持 **38400**（默认；如果之前改过 9600 要改回
-  38400）。K 头蓝牙适配器和有线 K 头写频线一样。USB-C 直连 115200 不受影响。
+- K 头 UART 固定 **38400**（固件已删除速率菜单）；K 头蓝牙适配器和有线
+  K 头写频线一样。USB-C 直连 115200 不受影响。
 - 0x0514 会关背光并把串口/TX 占用计时重置 6 秒，和有线 K 头一样，只发一次。
 - iOS 的 `K10Protocol.swift` 已加 `K1Vcp` 帧编解码，`K10BleManager` 有同样的
   方言检测；iOS 端只做 RAIL 监视，不把 K1 当 K10 去读 Flash/APRS。
@@ -76,8 +76,8 @@
 - **K 头写频线**：CH340 / CP210x / FTDI / PL2303，**38400 8N1**（`App/driver/uart.c`
   的 USART1 PA9/PA10）。App 用 `usb-serial-for-android:3.7.0`（JitPack）打开，
   按 VID 自动选路；`UsbRailLink.Kind` 区分 CDC 与 SERIAL，传输层在
-  `Pipe`/`CdcPipe`/`SerialPipe`，协议层一行不改。用 K 头线时电台
-  `SERVICE → KENSPD` 必须是 **38400**；接 K 头 BLE 适配器时同样是 **38400**。
+  `Pipe`/`CdcPipe`/`SerialPipe`，协议层一行不改。K 头 UART 固定 **38400**
+  （固件已删除速率菜单）；接 K 头 BLE 适配器时同样是 **38400**。
 - 两条链路共用：`0x0514` 握手、200 ms `0x0740` 轮询、`UvVcpProtocol` 解析。
   **固件的会话时间戳按端口存**，换端口（USB-C ↔ K 头）必须重新握手。
 - 帧（`UvVcpProtocol.kt`，照 K1 `App/app/uart.c` 和 tnc `js/vcp.js`）：

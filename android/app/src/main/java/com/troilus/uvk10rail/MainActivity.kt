@@ -684,9 +684,9 @@ class MainActivity : ComponentActivity() {
         if (firstFrame.await() == null) {
             linkState.value = LinkState.Error(
                 if (!ae10Ok)
-                    "K 头适配器 AE10 写入失败且无回复：确认电台 KENSPD 为 38400，适配器已插好"
+                    "K 头适配器 AE10 写入失败且无回复：确认适配器已插好"
                 else
-                    "K 头适配器无回复：确认电台 KENSPD 已设为 38400，适配器已插好")
+                    "K 头适配器无回复：确认适配器已插好")
             activeTransport.value = null
             ble.disconnect()
             return
@@ -1721,15 +1721,14 @@ private fun SettingsSub(
             ConnectionCard(
                 "蓝牙",
                 "BLE 0xFF12 · K10 Pro\n" +
-                    "K5V1、K1、K5V3 接蓝牙写频器，KENSPD 保持 38400（默认）即可",
+                    "K5V1、K1、K5V3 接蓝牙写频器",
                 linkState, Transport.BLE, onOpenBle, onDisconnect
             )
         }
         item {
             ConnectionCard(
                 "USB / K 头写频线",
-                "Type-C 直连 115200 · K 头线 38400（CH340 / CP210x / FTDI / PL2303）\n" +
-                    "用 K 头线时 KENSPD 保持 38400（默认）；USB-C 直连不受影响",
+                "Type-C 直连 115200 · K 头线 38400（CH340 / CP210x / FTDI / PL2303）",
                 linkState, Transport.USB, onOpenUsb, onDisconnect
             )
         }
