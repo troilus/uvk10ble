@@ -17,6 +17,9 @@ import org.json.JSONObject
 import java.io.File
 import kotlin.math.abs
 
+/** Cap for ordinary cards; favorites are exempt. */
+private const val MAX_PLAIN_RECORDS = 9999
+
 /**
  * Holds the merged per-train page list and persists it to a small JSON file
  * in app storage.  Merge/filter rules mirror the iOS app's RadioStore.swift
@@ -130,12 +133,12 @@ class RailRepository(private val context: Context) {
             }
         }
         if (changed) {
-            if (_records.value.size > 300) {
-                /* Keep every favorite and the newest 300 ordinary cards; a
+            if (_records.value.size > MAX_PLAIN_RECORDS) {
+                /* Keep every favorite and the newest ordinary cards; a
                  * pinned card must not be pushed out by new traffic. */
                 var plain = 0
                 _records.value = _records.value.filter { r ->
-                    r.favorite || plain++ < 300
+                    r.favorite || plain++ < MAX_PLAIN_RECORDS
                 }.toMutableList()
             }
             _version.value = _version.value + 1
@@ -519,7 +522,7 @@ class RailRepository(private val context: Context) {
             nextSeq = next
             var plain = 0
             _records.value = list.filter { r ->
-                r.favorite || plain++ < 300
+                r.favorite || plain++ < MAX_PLAIN_RECORDS
             }.toMutableList()
         } catch (e: Exception) { /* incompatible cache: start fresh */ }
     }

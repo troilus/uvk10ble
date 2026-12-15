@@ -55,6 +55,8 @@ import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Remove
@@ -68,11 +70,13 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
@@ -123,6 +127,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
 import kotlin.math.atan2
@@ -869,6 +877,10 @@ private fun RailScreen(
     val trainDataVersion = trainStatus.updatedAt
     val expandedCards = remember { mutableStateMapOf<String, Boolean>() }
     val scope = rememberCoroutineScope()
+    /* Map date: default today; switching tabs keeps the chosen day. */
+    var mapDayEpoch by rememberSaveable {
+        mutableStateOf(LocalDate.now().toEpochDay())
+    }
 
     /* System notifications: the repository emits cards that just became fully
      * decoded; the notifier decides "new train only" vs "every report". */
@@ -1043,16 +1055,21 @@ private fun RailScreen(
                         val lat = rec.latitude
                         val lon = rec.longitude
                         if (lat != null && lon != null) {
-                            /* The marker for a train carries its newest fix, so
-                             * center there, not on an older card of the same
-                             * train.  Highlight the train as well. */
+                            val cardDay = localDayEpoch(rec.timeMs)
+                            /* The marker for a train carries its newest fix on
+                             * that day, so center there, not on an older card
+                             * of the same train (or a newer card from another
+                             * day).  Highlight the train as well. */
                             val newest = records
                                 .filter {
                                     it.displayTrain == rec.displayTrain &&
-                                        it.latitude != null && it.longitude != null
+                                        it.latitude != null && it.longitude != null &&
+                                        !it.isRawOnly && it.displayTrain != "--" &&
+                                        localDayEpoch(it.timeMs) == cardDay
                                 }
                                 .maxByOrNull { it.timeMs }
                             MapCameraState.selectedTrain = rec.displayTrain
+                            mapDayEpoch = cardDay
                             centerSeq += 1
                             mapCenter = MapCenter(
                                 newest?.latitude ?: lat,
@@ -1067,6 +1084,8 @@ private fun RailScreen(
                 1 -> RailMapSub(
                     records = records,
                     version = version,
+                    selectedDayEpoch = mapDayEpoch,
+                    onDayChange = { mapDayEpoch = it },
                     centerRequest = mapCenter,
                     userFix = userFix,
                     railOverlay = railOverlay,
@@ -1742,6 +1761,10 @@ private fun parseKmPost(s: String): Double? {
     return km + meter / 1000.0
 }
 
+private fun localDayEpoch(timeMs: Long): Long =
+    Instant.ofEpochMilli(timeMs).atZone(ZoneId.systemDefault())
+        .toLocalDate().toEpochDay()
+
 @Composable
 private fun Badge(text: String) {
     Text(
@@ -1815,6 +1838,8 @@ private fun railFields(rec: RailRecord): List<RailField> {
 private fun RailMapSub(
     records: List<RailRecord>,
     version: Int,
+    selectedDayEpoch: Long,
+    onDayChange: (Long) -> Unit,
     centerRequest: MapCenter?,
     userFix: LocationTracker.Fix?,
     railOverlay: Boolean,
@@ -1824,9 +1849,25 @@ private fun RailMapSub(
 ) {
     var mapView by remember { mutableStateOf<RailMapView?>(null) }
     val context = LocalContext.current
-    val tracks = remember(records, version) {
+    val zone = remember { ZoneId.systemDefault() }
+    val selectedDay = remember(selectedDayEpoch) {
+        LocalDate.ofEpochDay(selectedDayEpoch)
+    }
+    val dayStart = remember(selectedDayEpoch) {
+        selectedDay.atStartOfDay(zone).toInstant().toEpochMilli()
+    }
+    val dayEnd = remember(selectedDayEpoch) {
+        selectedDay.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+    }
+    val dayText = remember(selectedDayEpoch) {
+        DateTimeFormatter.ofPattern("yyyy/MM/dd").format(selectedDay)
+    }
+    val todayEpoch = LocalDate.now().toEpochDay()
+    var dayRecenterSeq by remember { mutableIntStateOf(0) }
+    val tracks = remember(records, version, dayStart, dayEnd) {
         records.filter {
-            it.kind == RailRecord.Kind.LBJ &&
+            it.timeMs in dayStart until dayEnd &&
+                it.kind == RailRecord.Kind.LBJ &&
                 it.latitude != null && it.longitude != null &&
                 /* A detail page without its own short half has no train number
                  * (the borrow from the session is display-only).  Plot only
@@ -1840,6 +1881,12 @@ private fun RailMapSub(
                 }
             )
         }
+    }
+    LaunchedEffect(dayRecenterSeq, mapView) {
+        if (dayRecenterSeq == 0) return@LaunchedEffect
+        val newest = tracks.flatMap { it.fixes }.maxByOrNull { it.timeMs }
+            ?: return@LaunchedEffect
+        mapView?.setCenter(newest.lat, newest.lon)
     }
     Column(Modifier.fillMaxSize().clipToBounds()) {
         Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
@@ -1892,9 +1939,51 @@ private fun RailMapSub(
                 containerColor = Color(0xFF1565C0),
                 contentColor = Color.White
             ) { Icon(Icons.Filled.MyLocation, contentDescription = "定位") }
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 12.dp, bottom = 40.dp),
+                shape = RoundedCornerShape(20.dp),
+                color = Color.White,
+                shadowElevation = 3.dp
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = {
+                            onDayChange(selectedDayEpoch - 1)
+                            dayRecenterSeq++
+                        },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.KeyboardArrowLeft,
+                            contentDescription = "前一天"
+                        )
+                    }
+                    Text(
+                        dayText,
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    IconButton(
+                        onClick = {
+                            onDayChange(selectedDayEpoch + 1)
+                            dayRecenterSeq++
+                        },
+                        enabled = selectedDayEpoch < todayEpoch,
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.KeyboardArrowRight,
+                            contentDescription = "后一天"
+                        )
+                    }
+                }
+            }
             if (tracks.isEmpty()) {
                 Text(
-                    "暂无列车定位（仅列车预警详情含经纬度）",
+                    "$dayText 当天暂无列车定位",
                     color = MaterialTheme.colorScheme.outline,
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp)

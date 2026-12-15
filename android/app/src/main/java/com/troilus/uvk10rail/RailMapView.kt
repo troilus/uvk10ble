@@ -67,7 +67,6 @@ class RailMapView @JvmOverloads constructor(
     }
 
     /** History positions older than this are not drawn any more. */
-    private val historyMs = 2 * 60 * 60 * 1000L
 
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(160, 168, 178) }
     private val newestPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 120, 0) }
@@ -140,14 +139,11 @@ class RailMapView @JvmOverloads constructor(
     data class TrainTrack(val no: String, val fixes: List<Fix>)
 
     fun setTracks(tracks: List<TrainTrack>) {
-        /* Two-hour window: older fixes are history the operator cannot use and
-         * they pile up across days.  No connecting line: the radio reports a
-         * position, not a track, and a polyline between two reports reads as
-         * "the train went this way", which is a guess. */
-        val now = System.currentTimeMillis()
-        trains = tracks
-            .map { t -> t.copy(fixes = t.fixes.filter { now - it.timeMs <= historyMs }) }
-            .filter { it.fixes.isNotEmpty() }
+        /* The caller filters by the selected map day; keep every fix of that
+         * day.  No connecting line: the radio reports a position, not a track,
+         * and a polyline between two reports reads as "the train went this
+         * way", which is a guess. */
+        trains = tracks.filter { it.fixes.isNotEmpty() }
         // Only auto-center on first data, and only while the user has not
         // moved the map and no phone fix has arrived yet.
         if (!MapCameraState.hasCenter && userLat == null && !userMoved && !centeredOnUser) {
