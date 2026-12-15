@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -400,6 +401,9 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         notifyPermission.value = notifyPermissionGranted(this)
         refreshUsbDevices()
+        /* If the user granted location in system settings and came back, start
+         * tracking here; cards received earlier then get their distance. */
+        if (location.hasPermission()) location.start()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -846,6 +850,9 @@ private fun RailScreen(
     /* Hoisted out of RailListSub: switching tabs disposes the list, and a
      * local counter made the last card flash again on every return. */
     var flashedSeq by remember { mutableIntStateOf(0) }
+    /* Also hoisted: the list must come back to the same scroll position when
+     * the user returns from the map/settings tab, not jump to the newest card. */
+    val listState = rememberLazyListState()
 
     /* System notifications: the repository emits cards that just became fully
      * decoded; the notifier decides "new train only" vs "every report". */
@@ -1008,6 +1015,7 @@ private fun RailScreen(
                     lastAdded = lastAdded,
                     flashedSeq = flashedSeq,
                     onFlashed = { flashedSeq = it },
+                    listState = listState,
                     userFix = userFix,
                     debugOpen = showDebug,
                     debug = debug,
@@ -1066,6 +1074,7 @@ private fun RailScreen(
                     onToggleDebug = onToggleDebug,
                     onToggleNotify = onToggleNotify,
                     onToggleNotifyNewOnly = onToggleNotifyNewOnly,
+                    onTestNotify = { notifier.test() },
                     onLabelSize = onLabelSize,
                     onTextScale = onTextScale,
                     onCheckUpdate = onCheckUpdate,
@@ -1102,6 +1111,7 @@ private fun RailListSub(
     lastAdded: Int,
     flashedSeq: Int,
     onFlashed: (Int) -> Unit,
+    listState: LazyListState,
     userFix: LocationTracker.Fix?,
     debugOpen: Boolean,
     debug: RailDebug.Snapshot,
@@ -1113,10 +1123,11 @@ private fun RailListSub(
     /* version is a key too: a merge replaces the record instance, but keying
      * on it makes the list recompute even if some future path mutates in
      * place again. */
-    val visible = remember(records, version, showRawOnly) {
+    /* userFix.timeMs is a key so a fix that arrives after the cards were
+     * built recomposes the list and the per-card distance appears. */
+    val visible = remember(records, version, showRawOnly, userFix?.timeMs) {
         if (showRawOnly) records else records.filter { !it.isRawOnly }
     }
-    val listState = rememberLazyListState()
     /* Two flashes on the card that just appeared.  A page that merges into an
      * existing card does not change lastAdded, so the list stays put.  The
      * effect keys on lastAdded only: keying it on `records` too would cancel
@@ -1672,6 +1683,7 @@ private fun SettingsSub(
     onToggleDebug: (Boolean) -> Unit,
     onToggleNotify: (Boolean) -> Unit,
     onToggleNotifyNewOnly: (Boolean) -> Unit,
+    onTestNotify: () -> Unit,
     onLabelSize: (Float) -> Unit,
     onTextScale: (Float) -> Unit,
     onCheckUpdate: () -> Unit,
@@ -2011,6 +2023,22 @@ private fun SettingsSub(
                                 checked = notifyNewOnly,
                                 onCheckedChange = onToggleNotifyNewOnly
                             )
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().padding(top = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "检查通知声音",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = onTestNotify,
+                                enabled = notifyPermission,
+                                contentPadding = PaddingValues(0.dp)
+                            ) { Text("测试通知") }
                         }
                         if (!notifyPermission) {
                             Text(

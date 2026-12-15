@@ -8,6 +8,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.os.Build
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
@@ -37,12 +39,24 @@ class RailNotifier(private val context: Context) {
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
         val channel = NotificationChannel(
-            CHANNEL_ID, "列车解码", NotificationManager.IMPORTANCE_DEFAULT
+            CHANNEL_ID, "列车解码", NotificationManager.IMPORTANCE_HIGH
         ).apply {
             description = "解码完全正确的车次报告"
+            if (sound != null) setSound(sound, attrs)
+            enableVibration(true)
+            setShowBadge(true)
         }
         manager.createNotificationChannel(channel)
+        /* The first channel was created with default importance and no explicit
+         * sound; Android never rewrites an existing channel's settings, so
+         * drop it and let the new channel above apply. */
+        manager.deleteNotificationChannel(OLD_CHANNEL_ID)
     }
 
     /** Feed one freshly merged card; ignored unless notifications are on. */
@@ -101,8 +115,34 @@ class RailNotifier(private val context: Context) {
             .setShowWhen(true)
             .setAutoCancel(true)
             .setContentIntent(pending)
+            .setDefaults(Notification.DEFAULT_ALL)
+            .setPriority(Notification.PRIORITY_HIGH)
+            .setCategory(Notification.CATEGORY_EVENT)
+            .setOnlyAlertOnce(false)
             .build()
-        manager.notify(train.hashCode(), notification)
+        val id = train.hashCode()
+        /* A re-post with the same id is an update; some phones keep updates
+         * silent.  Cancel first so an updated card alerts again. */
+        manager.cancel(id)
+        manager.notify(id, notification)
+    }
+
+    /** Sample notification for the Settings test button. */
+    fun test() {
+        if (!permissionGranted()) return
+        val text = "如果你听到声音，车次通知正常；没有声音请检查系统通知设置"
+        val notification = Notification.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_train)
+            .setContentTitle("测试通知")
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setAutoCancel(true)
+            .setDefaults(Notification.DEFAULT_ALL)
+            .setPriority(Notification.PRIORITY_HIGH)
+            .setCategory(Notification.CATEGORY_EVENT)
+            .build()
+        manager.cancel(TEST_NOTIFICATION_ID)
+        manager.notify(TEST_NOTIFICATION_ID, notification)
     }
 
     private fun bodyText(rec: RailRecord): String = when (rec.kind) {
@@ -127,7 +167,9 @@ class RailNotifier(private val context: Context) {
             ) == PackageManager.PERMISSION_GRANTED
 
     private companion object {
-        const val CHANNEL_ID = "train_decode"
+        const val CHANNEL_ID = "train_decode_v2"
+        const val OLD_CHANNEL_ID = "train_decode"
+        const val TEST_NOTIFICATION_ID = 0x54524149 // "TRAI"
         const val KEY_NOTIFIED = "notified_trains"
         const val ALL_WINDOW_MS = 60_000L
         const val EXTRA_OPEN_TAB = "open_tab"
