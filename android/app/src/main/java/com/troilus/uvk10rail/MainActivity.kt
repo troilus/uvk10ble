@@ -1620,7 +1620,8 @@ private fun TrainDetailSection(info: TrainInfo, rec: RailRecord) {
         val meta = listOfNotNull(
             info.model.takeIf { it.isNotEmpty() }?.let { "车型 $it" },
             info.bureau.takeIf { it.isNotEmpty() }?.let { "担当 $it" },
-            info.eat.takeIf { it.isNotEmpty() }?.let { "餐车 $it" }
+            info.eat.takeIf { it.isNotEmpty() }?.let { "餐车 $it" },
+            info.aliasOf.takeIf { it.isNotEmpty() }?.let { "同 $it" }
         ).joinToString(" · ")
         if (meta.isNotEmpty()) {
             Text(

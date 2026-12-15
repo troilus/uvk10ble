@@ -51,7 +51,9 @@ data class TrainInfo(
     val desc: String,
     val bureau: String,
     val eat: String,
-    val stops: List<TrainStop>
+    val stops: List<TrainStop>,
+    /** Non-empty when this number is an alias of a number-change pair. */
+    val aliasOf: String = ""
 )
 
 data class TrainDataStatus(
@@ -112,12 +114,28 @@ class TrainRepository(context: Context) {
         val ln = lines ?: emptyList()
         val readable = db.readableDatabase
         for (k in keys) {
-            val info = queryTrain(readable, k, st, ln) ?: continue
+            val info = queryTrain(readable, k, st, ln, k, "") ?: continue
             cache.put(k, info)
             cache.put(info.no, info)
             return info
         }
+        /* Number-change pairs (V996/V997) only have one side in routes.dat;
+         * routes.js carries the alias map from t.i. */
+        for (k in keys) {
+            val base = queryAlias(readable, k) ?: continue
+            val info = queryTrain(readable, base, st, ln, k, base) ?: continue
+            cache.put(k, info)
+            return info
+        }
         return null
+    }
+
+    private fun queryAlias(db: SQLiteDatabase, alias: String): String? {
+        db.rawQuery(
+            "SELECT base FROM aliases WHERE alias = ?", arrayOf(alias)
+        ).use { c ->
+            return if (c.moveToFirst()) c.getString(0) else null
+        }
     }
 
     private fun candidates(rec: RailRecord): List<String> {
@@ -149,7 +167,9 @@ class TrainRepository(context: Context) {
         db: SQLiteDatabase,
         key: String,
         st: List<String>,
-        ln: List<String>
+        ln: List<String>,
+        displayNo: String = key,
+        aliasOf: String = ""
     ): TrainInfo? {
         var routesJson: String? = null
         var timesJson: String? = null
@@ -204,7 +224,7 @@ class TrainRepository(context: Context) {
             }
             if (stops.isEmpty()) return null
             TrainInfo(
-                no = key,
+                no = displayNo,
                 from = stops.first().name,
                 to = stops.last().name,
                 totalKm = stops.last().km,
@@ -213,7 +233,8 @@ class TrainRepository(context: Context) {
                 desc = desc,
                 bureau = bureau,
                 eat = eat,
-                stops = stops
+                stops = stops,
+                aliasOf = aliasOf
             )
         } catch (_: Exception) {
             null
@@ -308,6 +329,7 @@ class TrainRepository(context: Context) {
                 dbw.delete("routes", null, null)
                 dbw.delete("times", null, null)
                 dbw.delete("train_meta", null, null)
+                dbw.delete("aliases", null, null)
                 dbw.delete("meta", null, null)
                 val ri = parseRoutes(routesFile, dbw)
                 if (ri.count <= 0 || ri.stationsJson == "[]") {
@@ -455,6 +477,9 @@ class TrainRepository(context: Context) {
         val insertRoute = db.compileStatement(
             "INSERT OR REPLACE INTO routes(no, data) VALUES(?,?)"
         )
+        val insertAlias = db.compileStatement(
+            "INSERT OR REPLACE INTO aliases(alias, base) VALUES(?,?)"
+        )
         val r1 = jsonReader(file)
         r1.use { r ->
             r.beginObject()
@@ -464,6 +489,18 @@ class TrainRepository(context: Context) {
                     "built" -> built = r.nextString()
                     "stations" -> stationsJson = readStringArray(r).toString()
                     "lines" -> linesJson = readStringArray(r).toString()
+                    "aliases" -> {
+                        r.beginObject()
+                        while (r.hasNext()) {
+                            val alias = r.nextName()
+                            val base = r.nextString()
+                            insertAlias.clearBindings()
+                            insertAlias.bindString(1, alias)
+                            insertAlias.bindString(2, base)
+                            insertAlias.executeInsert()
+                        }
+                        r.endObject()
+                    }
                     "trains" -> {
                         r.beginObject()
                         while (r.hasNext()) {
@@ -597,7 +634,7 @@ class TrainRepository(context: Context) {
     }
 
     private class TrainDb(context: Context) :
-        SQLiteOpenHelper(context, "trains.db", null, 1) {
+        SQLiteOpenHelper(context, "trains.db", null, 2) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("CREATE TABLE routes(no TEXT PRIMARY KEY, data TEXT NOT NULL)")
             db.execSQL("CREATE TABLE times(no TEXT PRIMARY KEY, data TEXT NOT NULL)")
@@ -605,15 +642,18 @@ class TrainRepository(context: Context) {
                 "CREATE TABLE train_meta(no TEXT PRIMARY KEY, model TEXT, " +
                     "desc TEXT, bureau TEXT, eat TEXT)"
             )
+            db.execSQL(
+                "CREATE TABLE aliases(alias TEXT PRIMARY KEY, base TEXT NOT NULL)"
+            )
             db.execSQL("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            db.execSQL("DROP TABLE IF EXISTS routes")
-            db.execSQL("DROP TABLE IF EXISTS times")
-            db.execSQL("DROP TABLE IF EXISTS train_meta")
-            db.execSQL("DROP TABLE IF EXISTS meta")
-            onCreate(db)
+            if (oldVersion < 2) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS aliases(alias TEXT PRIMARY KEY, base TEXT NOT NULL)"
+                )
+            }
         }
     }
 
