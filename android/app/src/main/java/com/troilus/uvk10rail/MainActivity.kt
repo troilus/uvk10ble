@@ -1721,7 +1721,7 @@ private fun SettingsSub(
             ConnectionCard(
                 "蓝牙",
                 "BLE 0xFF12 · K10 Pro\n" +
-                    "K5V1、K1、K5V3 接蓝牙写频器，需要 KENSPD 改为 38400",
+                    "K5V1、K1、K5V3 接蓝牙写频器，KENSPD 保持 38400（默认）即可",
                 linkState, Transport.BLE, onOpenBle, onDisconnect
             )
         }
@@ -1729,7 +1729,7 @@ private fun SettingsSub(
             ConnectionCard(
                 "USB / K 头写频线",
                 "Type-C 直连 115200 · K 头线 38400（CH340 / CP210x / FTDI / PL2303）\n" +
-                    "用 K 头线时 KENSPD 设为 38400；USB-C 直连不受影响",
+                    "用 K 头线时 KENSPD 保持 38400（默认）；USB-C 直连不受影响",
                 linkState, Transport.USB, onOpenUsb, onDisconnect
             )
         }

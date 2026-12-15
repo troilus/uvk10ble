@@ -108,7 +108,7 @@ struct BleConnectSheet: View {
                 } header: {
                     Text("协议与过滤")
                 } footer: {
-                    Text("通信仅使用标准蓝牙串口透传通道，自动忽略固件升级服务。\nK5V1 / K1 / K5V3 接 K 头蓝牙适配器（BF_Writer 等）时，适配器模块串口 AE10 连接时自动写 38400，电台 SERVICE → KENSPD 也要设为 38400；有线 K 头写频线同为 38400。")
+                    Text("通信仅使用标准蓝牙串口透传通道，自动忽略固件升级服务。\nK5V1 / K1 / K5V3 接 K 头蓝牙适配器（BF_Writer 等）时，适配器模块串口 AE10 连接时自动写 38400，电台 SERVICE → KENSPD 保持 38400（默认）即可；有线 K 头写频线同为 38400。")
                 }
 
                 // 扫描列表
