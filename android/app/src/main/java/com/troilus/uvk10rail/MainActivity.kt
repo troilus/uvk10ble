@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GraphicEq
@@ -230,6 +231,8 @@ class MainActivity : ComponentActivity() {
     private val usbDevices = mutableStateListOf<UsbDevice>()
     private val showBleDialog = mutableStateOf(false)
     private val showUsbDialog = mutableStateOf(false)
+    /** Last USB radio the operator connected; the tool pages reopen it. */
+    private val toolDevice = mutableStateOf<UsbDevice?>(null)
     private val pendingDelete = mutableStateOf<RailRecord?>(null)
     /** Card whose long-press menu is open. */
     private val pendingAction = mutableStateOf<RailRecord?>(null)
@@ -351,6 +354,7 @@ class MainActivity : ComponentActivity() {
                     notifyNewOnly = notifyNewOnly,
                     notifyPermission = notifyPerm,
                     radioModel = radioModel,
+                    toolDevice = toolDevice.value,
                     checkingUpdate = checking,
                     bleDevices = scannedDevices.toList(),
                     usbDevices = usbDevices.toList(),
@@ -794,6 +798,7 @@ class MainActivity : ComponentActivity() {
     private fun connectUsbNow(device: UsbDevice) {
         activeTransport.value = null
         ble.disconnect()
+        toolDevice.value = device
         usb.connect(device)
         activeTransport.value = Transport.USB
         linkState.value = LinkState.Connecting(Transport.USB)
@@ -854,6 +859,7 @@ private fun RailScreen(
     notifyNewOnly: Boolean,
     notifyPermission: Boolean,
     radioModel: String,
+    toolDevice: UsbDevice?,
     checkingUpdate: Boolean,
     bleDevices: List<Pair<String, BluetoothDevice>>,
     usbDevices: List<UsbDevice>,
@@ -1134,6 +1140,41 @@ private fun RailScreen(
                             screen = "settings"
                             scope.launch { drawerState.close() }
                         }
+                        DrawerItem(
+                            label = "固件工具（测试版）",
+                            icon = Icons.Filled.Build,
+                            selected = screen == "tools",
+                            enabled = radioModel.isNotEmpty()
+                        ) {
+                            screen = "tools"
+                            scope.launch { drawerState.close() }
+                        }
+                        DrawerItem(
+                            label = "频率编辑器（测试版）",
+                            icon = Icons.Filled.Train,
+                            selected = screen == "channels",
+                            enabled = radioModel.isNotEmpty()
+                        ) {
+                            screen = "channels"
+                            scope.launch { drawerState.close() }
+                        }
+                        DrawerItem(
+                            label = "电台设置（测试版）",
+                            icon = Icons.Filled.Settings,
+                            selected = screen == "radioset",
+                            enabled = radioModel.isNotEmpty()
+                        ) {
+                            screen = "radioset"
+                            scope.launch { drawerState.close() }
+                        }
+                        if (radioModel.isEmpty()) {
+                            Text(
+                                "先在“设置 → 机型”里选择机型，上面的三个工具才可用。",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1265,6 +1306,21 @@ private fun RailScreen(
                         lookupLineIdx = idx
                         lookupLineName = name
                     }
+                )
+                "tools" -> FirmwareToolsScreen(
+                    device = toolDevice,
+                    model = radioModel,
+                    onPrepare = { onDisconnect() }
+                )
+                "channels" -> ChannelEditorScreen(
+                    device = toolDevice,
+                    model = radioModel,
+                    onPrepare = { onDisconnect() }
+                )
+                "radioset" -> RadioSettingsScreen(
+                    device = toolDevice,
+                    model = radioModel,
+                    onPrepare = { onDisconnect() }
                 )
                 "settings" -> SettingsSub(
                     linkState = linkState,
@@ -1423,6 +1479,7 @@ private fun DrawerItem(
     label: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     selected: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     NavigationDrawerItem(
@@ -1430,12 +1487,19 @@ private fun DrawerItem(
             Text(
                 label,
                 fontSize = 14.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (enabled) Color(0xFF37474F) else Color(0xFFB0BEC5)
             )
         },
-        icon = { Icon(icon, contentDescription = null) },
+        icon = {
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = if (enabled) Color(0xFF78909C) else Color(0xFFCFD8DC)
+            )
+        },
         selected = selected,
-        onClick = onClick,
+        onClick = { if (enabled) onClick() },
         modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
         colors = NavigationDrawerItemDefaults.colors(
             selectedContainerColor = Color(0xFFE3F2FD),
