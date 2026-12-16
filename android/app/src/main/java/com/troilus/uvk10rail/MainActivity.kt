@@ -2519,71 +2519,6 @@ private fun SettingsSub(
                 }
             }
         }
-        item { SectionTitle("诊断") }
-        item {
-            val debug by RailDebug.state.collectAsState()
-            val clipboard = LocalClipboardManager.current
-            val ctx = LocalContext.current
-            val clock = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
-            Card(
-                shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
-            ) {
-                Column(Modifier.padding(14.dp)) {
-                    Text(
-                        "收 ${debug.bodies} · 记录 ${debug.records} · 推送 ${debug.pushes} · 轮询 ${debug.polls}",
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = if (debug.drops > 0) Color(0xFFC62828)
-                        else Color(0xFF37474F)
-                    )
-                    Text(
-                        "空轮询 ${debug.emptyBodies} · 电台丢弃 ${debug.drops} · 最后数据 " +
-                            if (debug.lastBodyMs == 0L) "--"
-                            else clock.format(Date(debug.lastBodyMs)),
-                        fontSize = 12.sp,
-                        color = if (debug.drops > 0) Color(0xFFC62828)
-                        else MaterialTheme.colorScheme.outline,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
-                    /* 已发 vs 收到：差 1 且无坏帧 = 电台没回应答；有坏帧 =
-                     * 线上丢了字节（K 头 TXE 超时会跳字节）。 */
-                    Text(
-                        "已发轮询 ${debug.pollsSent} · 收到 ${debug.polls + debug.pushes}" +
-                            " · 坏帧 ${debug.badFrames}",
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = if (debug.badFrames > 0) Color(0xFFE65100)
-                        else MaterialTheme.colorScheme.outline,
-                        modifier = Modifier.padding(top = 2.dp)
-                    )
-                    if (debug.lastNote.isNotEmpty()) {
-                        Text(
-                            debug.lastNote,
-                            fontSize = 12.sp,
-                            color = Color(0xFFC62828),
-                            modifier = Modifier.padding(top = 4.dp)
-                        )
-                    }
-                    Row(
-                        Modifier.fillMaxWidth().padding(top = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                clipboard.setText(AnnotatedString(RailDebug.dump()))
-                                Toast.makeText(
-                                    ctx, "日志已复制", Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        ) { Text("复制日志") }
-                        OutlinedButton(onClick = { RailDebug.clear() }) { Text("清空日志") }
-                    }
-                }
-            }
-        }
         item { SectionTitle("地图") }
         item {
             Card(
@@ -2904,6 +2839,71 @@ private fun SettingsSub(
                     color = MaterialTheme.colorScheme.outline,
                     modifier = Modifier.padding(start = 4.dp)
                 )
+            }
+        }
+        item { SectionTitle("诊断") }
+        item {
+            val debug by RailDebug.state.collectAsState()
+            val clipboard = LocalClipboardManager.current
+            val ctx = LocalContext.current
+            val clock = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text(
+                        "收 ${debug.bodies} · 记录 ${debug.records} · 推送 ${debug.pushes} · 轮询 ${debug.polls}",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (debug.drops > 0) Color(0xFFC62828)
+                        else Color(0xFF37474F)
+                    )
+                    Text(
+                        "空轮询 ${debug.emptyBodies} · 电台丢弃 ${debug.drops} · 最后数据 " +
+                            if (debug.lastBodyMs == 0L) "--"
+                            else clock.format(Date(debug.lastBodyMs)),
+                        fontSize = 12.sp,
+                        color = if (debug.drops > 0) Color(0xFFC62828)
+                        else MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    /* 已发 vs 收到：差 1 且无坏帧 = 电台没回应答；有坏帧 =
+                     * 线上丢了字节（K 头 TXE 超时会跳字节）。 */
+                    Text(
+                        "已发轮询 ${debug.pollsSent} · 收到 ${debug.polls + debug.pushes}" +
+                            " · 坏帧 ${debug.badFrames}",
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (debug.badFrames > 0) Color(0xFFE65100)
+                        else MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(top = 2.dp)
+                    )
+                    if (debug.lastNote.isNotEmpty()) {
+                        Text(
+                            debug.lastNote,
+                            fontSize = 12.sp,
+                            color = Color(0xFFC62828),
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(RailDebug.dump()))
+                                Toast.makeText(
+                                    ctx, "日志已复制", Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        ) { Text("复制日志") }
+                        OutlinedButton(onClick = { RailDebug.clear() }) { Text("清空日志") }
+                    }
+                }
             }
         }
         item { SectionTitle("关于") }
