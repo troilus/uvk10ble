@@ -8,10 +8,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,6 +34,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -98,7 +101,11 @@ private fun ToolCard(
     body: String,
     action: String,
     enabled: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onOnline: (() -> Unit)? = null,
+    onlineLoading: Boolean = false,
+    onlineLabel: String = "线上加载",
+    content: @Composable ColumnScope.() -> Unit = {}
 ) {
     Card(
         shape = RoundedCornerShape(12.dp),
@@ -110,7 +117,25 @@ private fun ToolCard(
             Text(title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
             Text(body, fontSize = 12.sp, color = Color(TOOL_MUTED))
             Spacer(Modifier.height(8.dp))
-            Button(onClick = onClick, enabled = enabled) { Text(action) }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(onClick = onClick, enabled = enabled) { Text(action) }
+                if (onOnline != null) {
+                    OutlinedButton(
+                        onClick = onOnline,
+                        enabled = enabled && !onlineLoading
+                    ) { Text(onlineLabel) }
+                    if (onlineLoading) {
+                        CircularProgressIndicator(
+                            Modifier.width(16.dp).height(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                    }
+                }
+            }
+            content()
         }
     }
 }
@@ -175,6 +200,13 @@ internal fun FirmwareToolsScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var info by remember { mutableStateOf("") }
 
+    /* Online lists: only firmware needs the GitHub listing; the fonts and the
+     * two tables have fixed names and are downloaded directly. */
+    var onlineKind by remember { mutableStateOf("") }
+    var onlineFirmware by remember { mutableStateOf<List<FirmwareEntry>>(emptyList()) }
+    var onlineLoading by remember { mutableStateOf(false) }
+    var showAllFirmware by remember { mutableStateOf(false) }
+
     DisposableEffect(Unit) {
         onDispose { link.close() }
     }
@@ -192,7 +224,6 @@ internal fun FirmwareToolsScreen(
                 error = "读取文件失败"
             } else {
                 pendingBytes = bytes
-                pendingKind = pendingKind
                 pendingName = uri.lastPathSegment ?: "文件"
             }
         }
@@ -231,6 +262,51 @@ internal fun FirmwareToolsScreen(
         }
     }
 
+    /* Download one online file, then hand it to the same write path as a
+     * local file pick. */
+    fun fetch(path: String, kind: String, expected: Long) {
+        if (busy) return
+        busy = true
+        error = null
+        message = "下载中…"
+        progress = 0f
+        scope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    RemoteAssets.download(context, path, expected) { p -> progress = p }
+                }
+                pendingKind = kind
+                pendingName = path.substringAfterLast('/')
+                pendingBytes = bytes
+                message = "已下载 ${pendingName}（${bytes.size} 字节）"
+            } catch (e: Exception) {
+                error = e.message ?: "下载失败"
+            } finally {
+                busy = false
+                progress = null
+            }
+        }
+    }
+
+    fun loadFirmwareList(force: Boolean = false) {
+        if (onlineLoading) return
+        onlineLoading = true
+        error = null
+        scope.launch {
+            try {
+                val files = withContext(Dispatchers.IO) {
+                    RemoteAssets.list(context, "archive", force)
+                }
+                onlineFirmware = RemoteAssets.firmware(files, model)
+                if (onlineFirmware.isEmpty()) error = "线上没有匹配当前机型的固件"
+            } catch (e: Exception) {
+                error = e.message ?: "获取固件列表失败"
+            } finally {
+                onlineLoading = false
+            }
+        }
+    }
+
     Column(
         Modifier
             .fillMaxSize()
@@ -261,13 +337,89 @@ internal fun FirmwareToolsScreen(
             body = if (model == "v1") {
                 "K5/K6 V1：旧 bootloader（268 B 页），支持 .packed.bin 或裸 bin。"
             } else {
-                "K1 / K5 V3：0x0519 每页 256 B，裸 bin。"
+                "K1 / K5 V3：0x0519 每页 256 B，裸 bin（packed 会自动解包）。"
             },
-            action = "选择固件并刷写",
-            enabled = !busy
+            action = "选择本地固件",
+            enabled = !busy,
+            onClick = {
+                pendingKind = "fw"
+                openDoc.launch(arrayOf("application/octet-stream", "*/*"))
+            },
+            onOnline = {
+                if (onlineKind == "fw") {
+                    onlineKind = ""
+                } else {
+                    onlineKind = "fw"
+                    if (onlineFirmware.isEmpty()) loadFirmwareList()
+                }
+            },
+            onlineLoading = onlineLoading,
+            onlineLabel = "线上固件"
         ) {
-            pendingKind = "fw"
-            openDoc.launch(arrayOf("application/octet-stream", "*/*"))
+            if (onlineKind == "fw") {
+                val shown = if (showAllFirmware) onlineFirmware else onlineFirmware.take(5)
+                if (onlineFirmware.isEmpty() && !onlineLoading) {
+                    Text(
+                        "没有列表，可以刷新或直接选本地文件。",
+                        fontSize = 12.sp,
+                        color = Color(TOOL_MUTED)
+                    )
+                }
+                for (entry in shown) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !busy) {
+                                fetch(
+                                    "archive/" + entry.name,
+                                    "fw",
+                                    entry.size
+                                )
+                            }
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(entry.display(), fontSize = 13.sp)
+                            Text(
+                                formatBytes(entry.size),
+                                fontSize = 11.sp,
+                                color = Color(TOOL_MUTED)
+                            )
+                        }
+                        if (entry.suffix.isNotEmpty()) {
+                            Text(
+                                "测试",
+                                fontSize = 10.sp,
+                                color = Color(0xFFC62828),
+                                modifier = Modifier
+                                    .border(
+                                        1.dp,
+                                        Color(0xFFEF9A9A),
+                                        RoundedCornerShape(3.dp)
+                                    )
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Color(TOOL_BORDER)))
+                }
+                Row {
+                    TextButton(
+                        onClick = { loadFirmwareList(force = true) },
+                        enabled = !onlineLoading && !busy
+                    ) { Text("刷新列表", fontSize = 12.sp) }
+                    if (onlineFirmware.size > 5) {
+                        TextButton(onClick = { showAllFirmware = !showAllFirmware }) {
+                            Text(
+                                if (showAllFirmware) "只看最新 5 个"
+                                else "显示全部 ${onlineFirmware.size} 个",
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         ToolCard(
@@ -277,11 +429,30 @@ internal fun FirmwareToolsScreen(
             } else {
                 "16×16 → 0x18E000（261,696 B）；8×8 → 0x1CE000（65,424 B）。"
             },
-            action = "选择字库并刷写",
-            enabled = !busy && model != "v1"
+            action = "选择本地字库",
+            enabled = !busy && model != "v1",
+            onClick = {
+                pendingKind = "font"
+                openDoc.launch(arrayOf("application/octet-stream", "*/*"))
+            },
+            onOnline = {
+                onlineKind = if (onlineKind == "font") "" else "font"
+            },
+            onlineLabel = "线上字库"
         ) {
-            pendingKind = "font"
-            openDoc.launch(arrayOf("application/octet-stream", "*/*"))
+            if (onlineKind == "font") {
+                for ((label, path) in RemoteAssets.FONTS) {
+                    Text(
+                        label,
+                        fontSize = 13.sp,
+                        color = if (busy) Color(TOOL_MUTED) else Color(TOOL_BLUE),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !busy) { fetch(path, "font", -1L) }
+                            .padding(vertical = 9.dp)
+                    )
+                }
+            }
         }
 
         ToolCard(
@@ -289,13 +460,32 @@ internal fun FirmwareToolsScreen(
             body = if (model == "v1") {
                 "K5/K6 V1 不支持外置 flash 表写入。"
             } else {
-                "train-types.bin（LBJT，0x162000）/ models.bin（LBJM，0x163000），各 4 KB。"
+                "train-types.bin（LBJT，0x162000）/ loco-models.bin（LBJM，0x163000），各 4 KB。"
             },
-            action = "选择表文件并刷写",
-            enabled = !busy && model != "v1"
+            action = "选择本地表文件",
+            enabled = !busy && model != "v1",
+            onClick = {
+                pendingKind = "table"
+                openDoc.launch(arrayOf("application/octet-stream", "*/*"))
+            },
+            onOnline = {
+                onlineKind = if (onlineKind == "table") "" else "table"
+            },
+            onlineLabel = "线上表文件"
         ) {
-            pendingKind = "table"
-            openDoc.launch(arrayOf("application/octet-stream", "*/*"))
+            if (onlineKind == "table") {
+                for ((label, path) in RemoteAssets.TABLES) {
+                    Text(
+                        label,
+                        fontSize = 13.sp,
+                        color = if (busy) Color(TOOL_MUTED) else Color(TOOL_BLUE),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !busy) { fetch(path, "table", 4096L) }
+                            .padding(vertical = 9.dp)
+                    )
+                }
+            }
         }
 
         ToolCard(
@@ -306,18 +496,19 @@ internal fun FirmwareToolsScreen(
                 "读取 0xB000 起 512 B，导出 .bin。不做导入恢复。"
             },
             action = "读取并导出",
-            enabled = !busy
-        ) {
-            start { l ->
-                val base = if (model == "v1") 0x1E00 else 0xB000
-                val bytes = l.readEeprom(base, 512)
-                pendingKind = "calib"
-                pendingBytes = bytes
-                pendingName = "calib-${base.toString(16)}.bin"
-                saveDoc.launch("calib-${base.toString(16)}.bin")
-                "已读取 512 字节校准数据"
+            enabled = !busy,
+            onClick = {
+                start { l ->
+                    val base = if (model == "v1") 0x1E00 else 0xB000
+                    val bytes = l.readEeprom(base, 512)
+                    pendingKind = "calib"
+                    pendingBytes = bytes
+                    pendingName = "calib-${base.toString(16)}.bin"
+                    saveDoc.launch("calib-${base.toString(16)}.bin")
+                    "已读取 512 字节校准数据"
+                }
             }
-        }
+        )
     }
 
     /* The firmware / font / table selection completes above; act on it. */
@@ -356,16 +547,30 @@ internal fun FirmwareToolsScreen(
         }
         start { l ->
             when (kind) {
-                "font" -> flashRegion(
-                    l,
-                    bytes,
-                    listOf(0x18E000 to 0x3FE40, 0x1CE000 to 0x0FF90),
-                    { p -> progress = p },
-                    "字库"
-                )
+                "font" -> {
+                    /* The official .fon files carry one trailing CRLF the
+                     * firmware never stores. */
+                    var font = bytes
+                    if (font.size != 261696 && font.size != 65424 &&
+                        font.size >= 2 &&
+                        (font.size == 261698 || font.size == 65426)
+                    ) {
+                        font = font.copyOf(font.size - 2)
+                    }
+                    require(font.size == 261696 || font.size == 65424) {
+                        "字库大小不支持：${bytes.size} 字节"
+                    }
+                    flashRegion(
+                        l,
+                        font,
+                        listOf(0x18E000 to 0x3FE40, 0x1CE000 to 0xFF90),
+                        { p -> progress = p },
+                        "字库"
+                    )
+                }
                 "table" -> {
+                    require(bytes.size == 4096) { "表文件应为 4096 字节，实际 ${bytes.size}" }
                     val magic = String(bytes, 0, 4, Charsets.US_ASCII)
-                    require(bytes.size >= 0x1000) { "表文件不足 4 KB" }
                     require(magic == "LBJT" || magic == "LBJM") {
                         "表文件缺少 LBJT/LBJM 标记"
                     }

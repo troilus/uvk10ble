@@ -191,7 +191,7 @@ private const val KEY_PROMPTED_UPDATE = "update_prompted_code"
 private const val UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000L
 
 /** 0 B / 512 KB / 3.4 MB for the map cache line. */
-private fun formatBytes(bytes: Long): String = when {
+internal fun formatBytes(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
     else -> String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
