@@ -18,6 +18,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -53,6 +54,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.ExpandLess
@@ -61,8 +63,11 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Train
 import androidx.compose.material.icons.filled.Usb
@@ -70,6 +75,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
@@ -77,6 +83,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -92,8 +102,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -109,15 +121,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -930,6 +945,11 @@ private fun RailScreen(
     }
 
     LaunchedEffect(tab) {
+        /* 老版本的保存状态可能还留着 tab=2 (设置)，现在只有两个主标签。 */
+        if (tab > 1) {
+            tab = 0
+            return@LaunchedEffect
+        }
         if (tab == 1 && !locationAsked) {
             locationAsked = true
             onRequestLocation()
@@ -1040,64 +1060,173 @@ private fun RailScreen(
         )
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            // The map is a native AndroidView and is drawn above all Compose
-            // content.  Keep the TabRow inside the Scaffold top bar (outside
-            // the content area) so the map can never cover the three tabs.
-            Column(Modifier.background(Color.White)) {
-                TopAppBar(
-                    title = { Text("LBJ固件伴侣", fontWeight = FontWeight.SemiBold) },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = Color.White,
-                        titleContentColor = Color(0xFF1565C0)
-                    ),
-                    actions = { LinkDot(linkState) }
-                )
-                TabRow(
-                    selectedTabIndex = tab,
-                    containerColor = Color.White,
-                    contentColor = MaterialTheme.colorScheme.primary
-                ) {
-                    /* The 记录 tab is also the filter entry: from another tab
-                     * it just switches, while tapping it again (already
-                     * selected) pops the arrow and opens the sheet. */
-                    Tab(
-                        selected = tab == 0,
-                        onClick = {
-                            if (tab == 0) filterOpen = true else tab = 0
-                        },
-                        text = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("记录")
-                                if (tab == 0) {
-                                    Icon(
-                                        Icons.Filled.ArrowDropDown,
-                                        contentDescription = "筛选记录",
-                                        tint = if (selKinds.isEmpty() &&
-                                            selTypes.isEmpty()
-                                        ) Color(0xFF90A4AE)
-                                        else MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp)
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    var screen by rememberSaveable { mutableStateOf("main") }
+    val radioVersion = (linkState as? LinkState.Connected)?.version ?: ""
+    /* The map is a native View painted above the Compose canvas, so blank it
+     * while the end drawer is open instead of letting the tiles cover it. */
+    val mapCovered = drawerState.isOpen && screen == "main" && tab == 1
+
+    BackHandler(enabled = drawerState.isOpen || screen != "main") {
+        if (drawerState.isOpen) scope.launch { drawerState.close() } else screen = "main"
+    }
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            drawerContent = {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    ModalDrawerSheet(
+                        drawerContainerColor = Color.White,
+                        modifier = Modifier.width(292.dp)
+                    ) {
+                        DrawerHeader(radioVersion)
+                        DrawerItem(
+                            label = "时刻经由信息",
+                            icon = Icons.Filled.Search,
+                            selected = screen == "lookup"
+                        ) {
+                            screen = "lookup"
+                            scope.launch { drawerState.close() }
+                        }
+                        DrawerItem(
+                            label = "设置",
+                            icon = Icons.Filled.Settings,
+                            selected = screen == "settings"
+                        ) {
+                            screen = "settings"
+                            scope.launch { drawerState.close() }
+                        }
+                    }
+                }
+            }
+        ) {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Scaffold(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    topBar = {
+                        Column(Modifier.background(Color.White)) {
+                            TopAppBar(
+                                title = {
+                                    Text(
+                                        when (screen) {
+                                            "lookup" -> "时刻经由信息"
+                                            "settings" -> "设置"
+                                            else -> "LBJ固件伴侣"
+                                        },
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                },
+                                navigationIcon = {
+                                    if (screen != "main") {
+                                        IconButton(onClick = { screen = "main" }) {
+                                            Icon(
+                                                Icons.Filled.ArrowBack,
+                                                contentDescription = "返回",
+                                                tint = Color(0xFF1565C0)
+                                            )
+                                        }
+                                    }
+                                },
+                                colors = TopAppBarDefaults.topAppBarColors(
+                                    containerColor = Color.White,
+                                    titleContentColor = Color(0xFF1565C0)
+                                ),
+                                actions = {
+                                    LinkDot(linkState)
+                                    IconButton(
+                                        onClick = { scope.launch { drawerState.open() } }
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.Menu,
+                                            contentDescription = "菜单",
+                                            tint = Color(0xFF1565C0)
+                                        )
+                                    }
+                                }
+                            )
+                            if (screen == "main") {
+                                TabRow(
+                                    selectedTabIndex = tab,
+                                    containerColor = Color.White,
+                                    contentColor = MaterialTheme.colorScheme.primary
+                                ) {
+                                    /* The 记录 tab is also the filter entry: from another tab
+                                     * it just switches, while tapping it again (already
+                                     * selected) pops the arrow and opens the sheet. */
+                                    Tab(
+                                        selected = tab == 0,
+                                        onClick = {
+                                            if (tab == 0) filterOpen = true else tab = 0
+                                        },
+                                        text = {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text("记录")
+                                                if (tab == 0) {
+                                                    Icon(
+                                                        Icons.Filled.ArrowDropDown,
+                                                        contentDescription = "筛选记录",
+                                                        tint = if (selKinds.isEmpty() &&
+                                                            selTypes.isEmpty()
+                                                        ) Color(0xFF90A4AE)
+                                                        else MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    )
+                                    Tab(
+                                        selected = tab == 1,
+                                        onClick = { tab = 1 },
+                                        text = { Text("地图") }
                                     )
                                 }
                             }
                         }
-                    )
-                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("地图") })
-                    Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("设置") })
-                }
-            }
-        }
-    ) { pad ->
+                    }
+                ) { pad ->
         Column(
             Modifier
                 .padding(pad)
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            when (tab) {
+            when (screen) {
+                "lookup" -> TrainLookupScreen(
+                    trainRepo = trainRepo,
+                    status = trainStatus,
+                    onUpdate = { scope.launch { trainRepo.update() } }
+                )
+                "settings" -> SettingsSub(
+                    linkState = linkState,
+                    showRawOnly = showRawOnly,
+                    railOverlay = railOverlay,
+                    showDebug = showDebug,
+                    mapLabelSizeSp = mapLabelSizeSp,
+                    mapTextScale = mapTextScale,
+                    notifyEnabled = notifyEnabled,
+                    notifyNewOnly = notifyNewOnly,
+                    notifyPermission = notifyPermission,
+                    checkingUpdate = checkingUpdate,
+                    onOpenBle = onOpenBle,
+                    onOpenUsb = onOpenUsb,
+                    onDisconnect = onDisconnect,
+                    onToggleRawOnly = onToggleRawOnly,
+                    onToggleRailOverlay = onToggleRailOverlay,
+                    onToggleDebug = onToggleDebug,
+                    onToggleNotify = onToggleNotify,
+                    onToggleNotifyNewOnly = onToggleNotifyNewOnly,
+                    onTestNotify = { notifier.test() },
+                    trainStatus = trainStatus,
+                    onUpdateTrainData = { scope.launch { trainRepo.update() } },
+                    onLabelSize = onLabelSize,
+                    onTextScale = onTextScale,
+                    onCheckUpdate = onCheckUpdate,
+                    onFeedback = onFeedback,
+                    onClear = onClear
+                )
+                else -> when (tab) {
                 0 -> RailListSub(
                     records = records,
                     version = version,
@@ -1149,6 +1278,7 @@ private fun RailScreen(
                     onCardLongPress = onCardLongPress
                 )
                 1 -> RailMapSub(
+                    covered = mapCovered,
                     records = records,
                     version = version,
                     trainRepo = trainRepo,
@@ -1162,34 +1292,10 @@ private fun RailScreen(
                     textScale = mapTextScale,
                     onRequestLocation = onRequestLocation
                 )
-                else -> SettingsSub(
-                    linkState = linkState,
-                    showRawOnly = showRawOnly,
-                    railOverlay = railOverlay,
-                    showDebug = showDebug,
-                    mapLabelSizeSp = mapLabelSizeSp,
-                    mapTextScale = mapTextScale,
-                    notifyEnabled = notifyEnabled,
-                    notifyNewOnly = notifyNewOnly,
-                    notifyPermission = notifyPermission,
-                    checkingUpdate = checkingUpdate,
-                    onOpenBle = onOpenBle,
-                    onOpenUsb = onOpenUsb,
-                    onDisconnect = onDisconnect,
-                    onToggleRawOnly = onToggleRawOnly,
-                    onToggleRailOverlay = onToggleRailOverlay,
-                    onToggleDebug = onToggleDebug,
-                    onToggleNotify = onToggleNotify,
-                    onToggleNotifyNewOnly = onToggleNotifyNewOnly,
-                    onTestNotify = { notifier.test() },
-                    trainStatus = trainStatus,
-                    onUpdateTrainData = { scope.launch { trainRepo.update() } },
-                    onLabelSize = onLabelSize,
-                    onTextScale = onTextScale,
-                    onCheckUpdate = onCheckUpdate,
-                    onFeedback = onFeedback,
-                    onClear = onClear
-                )
+            }
+            }
+        }
+                }
             }
         }
     }
@@ -1211,6 +1317,64 @@ private fun RailScreen(
             onDismiss = { filterOpen = false }
         )
     }
+}
+
+@Composable
+private fun DrawerHeader(radioVersion: String) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 22.dp, end = 22.dp, top = 30.dp, bottom = 14.dp)
+    ) {
+        Text(
+            "LBJ固件伴侣",
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            color = Color(0xFF1565C0)
+        )
+        Text(
+            "版本 ${BuildConfig.VERSION_NAME}",
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.outline
+        )
+        if (radioVersion.isNotEmpty()) {
+            Text(
+                "电台 $radioVersion",
+                fontSize = 11.sp,
+                color = Color(0xFF2E7D32),
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun DrawerItem(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    NavigationDrawerItem(
+        label = {
+            Text(
+                label,
+                fontSize = 14.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+            )
+        },
+        icon = { Icon(icon, contentDescription = null) },
+        selected = selected,
+        onClick = onClick,
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+        colors = NavigationDrawerItemDefaults.colors(
+            selectedContainerColor = Color(0xFFE3F2FD),
+            selectedTextColor = Color(0xFF1565C0),
+            selectedIconColor = Color(0xFF1565C0),
+            unselectedTextColor = Color(0xFF37474F),
+            unselectedIconColor = Color(0xFF78909C)
+        )
+    )
 }
 
 @Composable
@@ -1890,7 +2054,7 @@ private fun RailCard(
                     )
                 }
                 if (expanded) {
-                    TrainDetailSection(info, rec)
+                    TrainDetailSection(info, currentStopIndex(info, rec))
                 }
             }
         }
@@ -1898,10 +2062,7 @@ private fun RailCard(
 }
 
 @Composable
-private fun TrainDetailSection(info: TrainInfo, rec: RailRecord) {
-    val here = remember(info, "${rec.kind}|${rec.km}|${rec.kmPost}|${rec.sessKm}") {
-        currentStopIndex(info, rec)
-    }
+internal fun TrainDetailSection(info: TrainInfo, here: Int) {
     val pair = info.pair
     val hasCode = pair != null && pair.chg.isNotEmpty() && pair.codes.isNotEmpty()
     /* Same per-stop code rule as the web: a change station shows old/new and
@@ -2101,7 +2262,7 @@ private fun TrainDetailSection(info: TrainInfo, rec: RailRecord) {
     }
 }
 
-private fun fmtTrainMin(v: Int?): String {
+internal fun fmtTrainMin(v: Int?): String {
     if (v == null) return "—"
     val day = v / 1440
     val hh = (v % 1440) / 60
@@ -2220,7 +2381,8 @@ private fun RailMapSub(
     railOverlay: Boolean,
     labelSizeSp: Float,
     textScale: Float,
-    onRequestLocation: () -> Unit
+    onRequestLocation: () -> Unit,
+    covered: Boolean = false
 ) {
     var mapView by remember { mutableStateOf<RailMapView?>(null) }
     val context = LocalContext.current
@@ -2273,7 +2435,9 @@ private fun RailMapSub(
                         it.setBaseScale(textScale)
                     }
                 },
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(if (covered) 0f else 1f)
             ) { view ->
                 view.setTracks(tracks)
                 view.setRailOverlay(railOverlay)

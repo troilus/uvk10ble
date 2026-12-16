@@ -75,6 +75,51 @@ data class TrainInfo(
     val aliasOf: String = ""
 )
 
+/** One row of the 车次 search list: canonical number, display label and ends. */
+data class TrainSummary(
+    val no: String,
+    val label: String,
+    val from: String,
+    val to: String
+)
+
+/** One station hit from the 车站 search, with the number of trains calling. */
+data class StationSummary(
+    val idx: Int,
+    val name: String,
+    val trains: Int
+)
+
+/** One line hit from the 线路 search (name, trains, stations, length). */
+data class LineSummary(
+    val idx: Int,
+    val name: String,
+    val trains: Int,
+    val stations: Int,
+    val km: Int
+)
+
+/** A train calling at a station: the station page's row. */
+data class StationTrain(
+    val no: String,
+    val label: String,
+    val from: String,
+    val to: String,
+    val arr: Int?,
+    val dep: Int?,
+    val km: Int
+)
+
+/** A train running over a line: the line page's row. */
+data class LineTrain(
+    val no: String,
+    val label: String,
+    val from: String,
+    val to: String,
+    val km: Int,
+    val toKm: Int
+)
+
 data class TrainDataStatus(
     val version: String = "",
     val built: String = "",
@@ -108,6 +153,8 @@ class TrainRepository(context: Context) {
     @Volatile private var lines: List<String>? = null
     /** code -> canonical train key + display label (V997 -> V996 / V996/V997). */
     @Volatile private var identities: Map<String, TrainIdentity>? = null
+    /** 车站/线路倒排表已按当前数据建好（train_summary 等表可用）。 */
+    @Volatile private var indexReady = false
 
     private val _status = MutableStateFlow(TrainDataStatus())
     val status: StateFlow<TrainDataStatus> = _status.asStateFlow()
@@ -119,6 +166,7 @@ class TrainRepository(context: Context) {
         scope.launch {
             loadStatusFromDb()
             loadIdentities()
+            ensureIndexes()
         }
     }
 
@@ -157,6 +205,330 @@ class TrainRepository(context: Context) {
             return info
         }
         return null
+    }
+
+    /* ------------------------- 时刻/经由查询 ---------------------------- */
+
+    /** 车次详情：先按原号码找，找不到再按换车次对/别名回到基准车次。 */
+    suspend fun byNumber(input: String): TrainInfo? = withContext(Dispatchers.IO) {
+        val code = input.trim().uppercase(Locale.US)
+        if (code.isEmpty()) return@withContext null
+        ensureStations()
+        val st = stations ?: return@withContext null
+        if (st.isEmpty()) return@withContext null
+        val ln = lines ?: emptyList()
+        val rdb = db.readableDatabase
+        queryTrain(rdb, code, st, ln, code, "")?.let { return@withContext it }
+        val pairBase = queryPairBase(rdb, code)
+        val base = pairBase ?: queryAlias(rdb, code) ?: return@withContext null
+        queryTrain(rdb, base, st, ln, code, if (pairBase == null) base else "")
+    }
+
+    /** 车次号搜索（子串匹配，忽略大小写）。 */
+    suspend fun searchTrains(query: String): List<TrainSummary> =
+        withContext(Dispatchers.IO) {
+            val q = query.trim().uppercase(Locale.US)
+            if (q.isEmpty()) return@withContext emptyList()
+            ensureIndexes()
+            val out = ArrayList<TrainSummary>()
+            try {
+                db.readableDatabase.rawQuery(
+                    "SELECT no, label, from_name, to_name FROM train_summary " +
+                        "WHERE no LIKE ? ORDER BY no LIMIT 200",
+                    arrayOf("%$q%")
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        out.add(
+                            TrainSummary(
+                                c.getString(0),
+                                c.getString(1) ?: "",
+                                c.getString(2) ?: "",
+                                c.getString(3) ?: ""
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) { }
+            out
+        }
+
+    /** 车站名搜索（汉字子串匹配）。 */
+    suspend fun searchStations(query: String): List<StationSummary> =
+        withContext(Dispatchers.IO) {
+            val q = query.trim()
+            if (q.isEmpty()) return@withContext emptyList()
+            ensureIndexes()
+            val out = ArrayList<StationSummary>()
+            try {
+                db.readableDatabase.rawQuery(
+                    "SELECT idx, name, trains FROM station_summary " +
+                        "WHERE name LIKE ? ORDER BY trains DESC, name LIMIT 200",
+                    arrayOf("%$q%")
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        out.add(StationSummary(c.getInt(0), c.getString(1) ?: "", c.getInt(2)))
+                    }
+                }
+            } catch (_: Exception) { }
+            out
+        }
+
+    /** 线路名搜索（汉字子串匹配；换乘站 "A/B" 不算线路）。 */
+    suspend fun searchLines(query: String): List<LineSummary> =
+        withContext(Dispatchers.IO) {
+            val q = query.trim()
+            if (q.isEmpty()) return@withContext emptyList()
+            ensureIndexes()
+            val out = ArrayList<LineSummary>()
+            try {
+                db.readableDatabase.rawQuery(
+                    "SELECT idx, name, trains, stations, km FROM line_summary " +
+                        "WHERE name LIKE ? AND instr(name, '/') = 0 " +
+                        "ORDER BY trains DESC, name LIMIT 200",
+                    arrayOf("%$q%")
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        out.add(
+                            LineSummary(
+                                c.getInt(0),
+                                c.getString(1) ?: "",
+                                c.getInt(2),
+                                c.getInt(3),
+                                c.getInt(4)
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) { }
+            out
+        }
+
+    /** 经过某站的全部车次（按本站里程排序）。 */
+    suspend fun stationTrains(stationIdx: Int): List<StationTrain> =
+        withContext(Dispatchers.IO) {
+            ensureIndexes()
+            val out = ArrayList<StationTrain>()
+            try {
+                db.readableDatabase.rawQuery(
+                    "SELECT s.no, s.km, s.arr, s.dep, " +
+                        "IFNULL(ts.label,''), IFNULL(ts.from_name,''), IFNULL(ts.to_name,'') " +
+                        "FROM stop_index s LEFT JOIN train_summary ts ON ts.no = s.no " +
+                        "WHERE s.station_idx = ? ORDER BY s.km LIMIT 500",
+                    arrayOf(stationIdx.toString())
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        out.add(
+                            StationTrain(
+                                c.getString(0),
+                                c.getString(4) ?: "",
+                                c.getString(5) ?: "",
+                                c.getString(6) ?: "",
+                                if (c.isNull(2)) null else c.getInt(2),
+                                if (c.isNull(3)) null else c.getInt(3),
+                                c.getInt(1)
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) { }
+            out
+        }
+
+    /** 运行在某条线路上的车次（按进入线路的里程排序）。 */
+    suspend fun lineTrains(lineIdx: Int): List<LineTrain> =
+        withContext(Dispatchers.IO) {
+            ensureIndexes()
+            val out = ArrayList<LineTrain>()
+            try {
+                db.readableDatabase.rawQuery(
+                    "SELECT l.no, l.km, l.to_km, " +
+                        "IFNULL(ts.label,''), IFNULL(ts.from_name,''), IFNULL(ts.to_name,'') " +
+                        "FROM line_index l LEFT JOIN train_summary ts ON ts.no = l.no " +
+                        "WHERE l.line_idx = ? ORDER BY l.km LIMIT 500",
+                    arrayOf(lineIdx.toString())
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        out.add(
+                            LineTrain(
+                                c.getString(0),
+                                c.getString(3) ?: "",
+                                c.getString(4) ?: "",
+                                c.getString(5) ?: "",
+                                c.getInt(1),
+                                c.getInt(2)
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) { }
+            out
+        }
+
+    /**
+     * Builds the station/line inverted index (and the per-train summary) from
+     * the routes already in the database.  Runs at the end of an update and
+     * lazily once after a schema upgrade, so an existing 10 MB dataset does not
+     * have to be downloaded again.  Rows are streamed, never held in memory.
+     */
+    @Synchronized
+    private fun ensureIndexes() {
+        if (indexReady) return
+        try {
+            loadStatusFromDb()
+            val rdb = db.readableDatabase
+            val ver = rdb.rawQuery(
+                "SELECT value FROM meta WHERE key = 'index_ver'", null
+            ).use { if (it.moveToFirst()) it.getString(0) else null }
+            val count = rdb.rawQuery("SELECT COUNT(*) FROM routes", null).use {
+                if (it.moveToFirst()) it.getInt(0) else 0
+            }
+            if (count > 0 && ver != INDEX_VERSION) {
+                ensureStations()
+                val st = stations ?: return
+                val ln = lines ?: emptyList()
+                val wdb = db.writableDatabase
+                wdb.beginTransaction()
+                try {
+                    buildIndexes(wdb, st, ln)
+                    putMeta(wdb, "index_ver", INDEX_VERSION)
+                    wdb.setTransactionSuccessful()
+                } finally {
+                    wdb.endTransaction()
+                }
+            }
+            indexReady = true
+        } catch (_: Exception) {
+            indexReady = false
+        }
+    }
+
+    private fun buildIndexes(dbw: SQLiteDatabase, st: List<String>, ln: List<String>) {
+        dbw.delete("train_summary", null, null)
+        dbw.delete("stop_index", null, null)
+        dbw.delete("line_index", null, null)
+
+        val labels = HashMap<String, String>()
+        dbw.rawQuery("SELECT no, data FROM pairs", null).use { c ->
+            while (c.moveToNext()) {
+                parsePair(c.getString(1))?.let { p ->
+                    if (p.label.isNotEmpty()) labels[c.getString(0)] = p.label
+                }
+            }
+        }
+
+        val stmtTrain = dbw.compileStatement(
+            "INSERT OR REPLACE INTO train_summary(no, label, from_name, to_name) VALUES(?,?,?,?)"
+        )
+        val stmtStop = dbw.compileStatement(
+            "INSERT INTO stop_index(station_idx, no, stop_idx, km, arr, dep) VALUES(?,?,?,?,?,?)"
+        )
+        val stmtLine = dbw.compileStatement(
+            "INSERT INTO line_index(line_idx, no, stop_idx, station_idx, km, to_km) " +
+                "VALUES(?,?,?,?,?,?)"
+        )
+        dbw.rawQuery(
+            "SELECT r.no, r.data, t.data FROM routes r LEFT JOIN times t ON t.no = r.no", null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val no = c.getString(0)
+                val times = HashMap<Int, Pair<Int?, Int?>>()
+                if (!c.isNull(2)) {
+                    try {
+                        val tv = JSONArray(c.getString(2))
+                        if (tv.length() > 0) {
+                            val arr = tv.getJSONArray(0)
+                            for (i in 0 until arr.length()) {
+                                val e = arr.optJSONArray(i) ?: continue
+                                val idx = e.optInt(0, -1)
+                                if (idx < 0) continue
+                                val a = if (e.isNull(1)) null else e.optInt(1)
+                                val d = if (e.isNull(2)) null else e.optInt(2)
+                                times[idx] = a to d
+                            }
+                        }
+                    } catch (_: Exception) { }
+                }
+                val route = try {
+                    JSONArray(c.getString(1)).optJSONArray(0)
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                val n = route.length()
+                if (n == 0) continue
+                val firstIdx = route.optJSONArray(0)?.optInt(0, -1) ?: -1
+                val lastIdx = route.optJSONArray(n - 1)?.optInt(0, -1) ?: -1
+                val fromName = st.getOrNull(firstIdx) ?: ""
+                val toName = st.getOrNull(lastIdx) ?: ""
+                val lastKm = route.optJSONArray(n - 1)?.optInt(2, 0) ?: 0
+                stmtTrain.clearBindings()
+                stmtTrain.bindString(1, no)
+                stmtTrain.bindString(2, labels[no] ?: no)
+                stmtTrain.bindString(3, fromName)
+                stmtTrain.bindString(4, toName)
+                stmtTrain.executeInsert()
+                for (i in 0 until n) {
+                    val e = route.optJSONArray(i) ?: continue
+                    val sIdx = e.optInt(0, -1)
+                    val lIdx = e.optInt(1, -1)
+                    val km = e.optInt(2, 0)
+                    val t = times[i]
+                    stmtStop.clearBindings()
+                    stmtStop.bindLong(1, sIdx.toLong())
+                    stmtStop.bindString(2, no)
+                    stmtStop.bindLong(3, i.toLong())
+                    stmtStop.bindLong(4, km.toLong())
+                    if (t?.first != null) stmtStop.bindLong(5, t.first!!.toLong())
+                    else stmtStop.bindNull(5)
+                    if (t?.second != null) stmtStop.bindLong(6, t.second!!.toLong())
+                    else stmtStop.bindNull(6)
+                    stmtStop.executeInsert()
+                    stmtLine.clearBindings()
+                    stmtLine.bindLong(1, lIdx.toLong())
+                    stmtLine.bindString(2, no)
+                    stmtLine.bindLong(3, i.toLong())
+                    stmtLine.bindLong(4, sIdx.toLong())
+                    stmtLine.bindLong(5, km.toLong())
+                    stmtLine.bindLong(6, lastKm.toLong())
+                    stmtLine.executeInsert()
+                }
+            }
+        }
+
+        dbw.delete("station_summary", null, null)
+        dbw.delete("line_summary", null, null)
+        dbw.execSQL(
+            "INSERT INTO station_summary(idx, name, trains) " +
+                "SELECT station_idx, '', COUNT(DISTINCT no) FROM stop_index GROUP BY station_idx"
+        )
+        val stmtSt = dbw.compileStatement(
+            "UPDATE station_summary SET name = ? WHERE idx = ?"
+        )
+        dbw.rawQuery("SELECT idx FROM station_summary", null).use { c ->
+            while (c.moveToNext()) {
+                val idx = c.getInt(0)
+                stmtSt.clearBindings()
+                stmtSt.bindString(1, st.getOrNull(idx) ?: "")
+                stmtSt.bindLong(2, idx.toLong())
+                stmtSt.executeUpdateDelete()
+            }
+        }
+        dbw.execSQL(
+            "INSERT INTO line_summary(idx, name, trains, stations, km) " +
+                "SELECT line_idx, '', COUNT(DISTINCT no), COUNT(DISTINCT station_idx), MAX(km) " +
+                "FROM line_index GROUP BY line_idx"
+        )
+        val stmtLn = dbw.compileStatement(
+            "UPDATE line_summary SET name = ? WHERE idx = ?"
+        )
+        dbw.rawQuery("SELECT idx FROM line_summary", null).use { c ->
+            while (c.moveToNext()) {
+                val idx = c.getInt(0)
+                stmtLn.clearBindings()
+                stmtLn.bindString(1, ln.getOrNull(idx) ?: "")
+                stmtLn.bindLong(2, idx.toLong())
+                stmtLn.executeUpdateDelete()
+            }
+        }
     }
 
     private fun queryAlias(db: SQLiteDatabase, alias: String): String? {
@@ -498,6 +870,13 @@ class TrainRepository(context: Context) {
                 putMeta(dbw, "count", ri.count.toString())
                 putMeta(dbw, "stations", ri.stationsJson)
                 putMeta(dbw, "lines", ri.linesJson)
+                setProgress("建立车站/线路索引…")
+                buildIndexes(
+                    dbw,
+                    parseStringList(ri.stationsJson),
+                    parseStringList(ri.linesJson)
+                )
+                putMeta(dbw, "index_ver", INDEX_VERSION)
                 dbw.setTransactionSuccessful()
             } finally {
                 dbw.endTransaction()
@@ -506,6 +885,7 @@ class TrainRepository(context: Context) {
             cache.evictAll()
             stations = null
             lines = null
+            indexReady = true
             loadIdentities()
             _status.value = TrainDataStatus(
                 version = ri.ver.ifEmpty { metaInfo.ver },
@@ -867,7 +1247,7 @@ class TrainRepository(context: Context) {
     }
 
     private class TrainDb(context: Context) :
-        SQLiteOpenHelper(context, "trains.db", null, 3) {
+        SQLiteOpenHelper(context, "trains.db", null, 4) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("CREATE TABLE routes(no TEXT PRIMARY KEY, data TEXT NOT NULL)")
             db.execSQL("CREATE TABLE times(no TEXT PRIMARY KEY, data TEXT NOT NULL)")
@@ -885,6 +1265,7 @@ class TrainRepository(context: Context) {
                 "CREATE TABLE pair_codes(code TEXT PRIMARY KEY, base TEXT NOT NULL)"
             )
             db.execSQL("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+            createIndexTables(db)
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -901,11 +1282,40 @@ class TrainRepository(context: Context) {
                     "CREATE TABLE IF NOT EXISTS pair_codes(code TEXT PRIMARY KEY, base TEXT NOT NULL)"
                 )
             }
+            if (oldVersion < 4) createIndexTables(db)
+        }
+
+        /** 车站/线路查询用的倒排表（由 TrainRepository.buildIndexes 填充）。 */
+        private fun createIndexTables(db: SQLiteDatabase) {
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS train_summary(no TEXT PRIMARY KEY, label TEXT, " +
+                    "from_name TEXT, to_name TEXT)"
+            )
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS stop_index(station_idx INTEGER, no TEXT, " +
+                    "stop_idx INTEGER, km INTEGER, arr INTEGER, dep INTEGER)"
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_stop_index ON stop_index(station_idx)")
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS line_index(line_idx INTEGER, no TEXT, " +
+                    "stop_idx INTEGER, station_idx INTEGER, km INTEGER, to_km INTEGER)"
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_line_index ON line_index(line_idx)")
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS station_summary(idx INTEGER PRIMARY KEY, " +
+                    "name TEXT, trains INTEGER)"
+            )
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS line_summary(idx INTEGER PRIMARY KEY, " +
+                    "name TEXT, trains INTEGER, stations INTEGER, km INTEGER)"
+            )
         }
     }
 
     private companion object {
         const val ROUTES_URL = "https://cr.xanyi.eu.org/routes.js.gz"
         const val META_URL = "https://cr.xanyi.eu.org/meta.js.gz"
+        /** Bump when buildIndexes() changes layout, forces a one-time rebuild. */
+        const val INDEX_VERSION = "1"
     }
 }
