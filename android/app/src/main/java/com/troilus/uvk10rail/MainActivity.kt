@@ -2451,6 +2451,74 @@ private fun SettingsSub(
                 linkState, Transport.USB, onOpenUsb, onDisconnect
             )
         }
+        item { SectionTitle("车次/经由数据") }
+        item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("车次时刻与经由", fontWeight = FontWeight.SemiBold)
+                            if (trainStatus.version.isNotEmpty()) {
+                                Text(
+                                    "版本 ${trainStatus.version}" +
+                                        (if (trainStatus.built.isNotEmpty())
+                                            " · ${trainStatus.built}" else ""),
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                                Text(
+                                    "${trainStatus.trainCount} 个车次" +
+                                        (if (trainStatus.updatedAt > 0)
+                                            " · 更新于 " + SimpleDateFormat(
+                                                "yyyy/MM/dd HH:mm", Locale.getDefault()
+                                            ).format(Date(trainStatus.updatedAt))
+                                        else ""),
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                            } else {
+                                Text(
+                                    "尚未更新",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                            }
+                        }
+                        Button(
+                            onClick = onUpdateTrainData,
+                            enabled = !trainStatus.updating
+                        ) { Text(if (trainStatus.updating) "更新中…" else "更新") }
+                    }
+                    if (trainStatus.updating && trainStatus.progress.isNotEmpty()) {
+                        Text(
+                            trainStatus.progress,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.outline,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    }
+                    val err = trainStatus.error
+                    if (err != null) {
+                        Text(
+                            err,
+                            fontSize = 11.sp,
+                            color = Color(0xFFC62828),
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    }
+                    Text(
+                        "数据来自 cr.xanyi.eu.org；更新后卡片底部可展开时刻与经由。",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
+            }
+        }
         item { SectionTitle("诊断") }
         item {
             val debug by RailDebug.state.collectAsState()
@@ -2836,74 +2904,6 @@ private fun SettingsSub(
                     color = MaterialTheme.colorScheme.outline,
                     modifier = Modifier.padding(start = 4.dp)
                 )
-            }
-        }
-        item { SectionTitle("车次/经由数据") }
-        item {
-            Card(
-                shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
-            ) {
-                Column(Modifier.padding(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("车次时刻与经由", fontWeight = FontWeight.SemiBold)
-                            if (trainStatus.version.isNotEmpty()) {
-                                Text(
-                                    "版本 ${trainStatus.version}" +
-                                        (if (trainStatus.built.isNotEmpty())
-                                            " · ${trainStatus.built}" else ""),
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.outline
-                                )
-                                Text(
-                                    "${trainStatus.trainCount} 个车次" +
-                                        (if (trainStatus.updatedAt > 0)
-                                            " · 更新于 " + SimpleDateFormat(
-                                                "yyyy/MM/dd HH:mm", Locale.getDefault()
-                                            ).format(Date(trainStatus.updatedAt))
-                                        else ""),
-                                    fontSize = 11.sp,
-                                    color = MaterialTheme.colorScheme.outline
-                                )
-                            } else {
-                                Text(
-                                    "尚未更新",
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.outline
-                                )
-                            }
-                        }
-                        Button(
-                            onClick = onUpdateTrainData,
-                            enabled = !trainStatus.updating
-                        ) { Text(if (trainStatus.updating) "更新中…" else "更新") }
-                    }
-                    if (trainStatus.updating && trainStatus.progress.isNotEmpty()) {
-                        Text(
-                            trainStatus.progress,
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.padding(top = 6.dp)
-                        )
-                    }
-                    val err = trainStatus.error
-                    if (err != null) {
-                        Text(
-                            err,
-                            fontSize = 11.sp,
-                            color = Color(0xFFC62828),
-                            modifier = Modifier.padding(top = 6.dp)
-                        )
-                    }
-                    Text(
-                        "数据来自 cr.xanyi.eu.org；更新后卡片底部可展开时刻与经由。",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.outline,
-                        modifier = Modifier.padding(top = 6.dp)
-                    )
-                }
             }
         }
         item { SectionTitle("关于") }
