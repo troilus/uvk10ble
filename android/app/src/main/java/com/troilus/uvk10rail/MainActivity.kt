@@ -31,6 +31,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -51,6 +53,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -68,10 +71,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -85,6 +90,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -867,6 +873,51 @@ private fun RailScreen(
     val debug by RailDebug.state.collectAsState()
     var mapCenter by remember { mutableStateOf<MapCenter?>(null) }
     var centerSeq by remember { mutableIntStateOf(0) }
+    /* Record filter.  Hoisted here (and saveable) so switching tabs or
+     * rotating keeps it, but a cold start goes back to "show everything".
+     * The saved values are primitives on purpose - a Set is not bundle
+     * saveable: bits 0/1 hide 列车预警 / 车次号校核, hiddenTypesRaw is a
+     * '\u0000'-joined list of 车次类型.  Hidden sets (not chosen sets) are
+     * stored so a category that appears later is still visible. */
+    var filterOpen by rememberSaveable { mutableStateOf(false) }
+    var hiddenKindsRaw by rememberSaveable { mutableIntStateOf(0) }
+    var hiddenTypesRaw by rememberSaveable { mutableStateOf("") }
+    val hiddenKinds = remember(hiddenKindsRaw) {
+        setOfNotNull(
+            if (hiddenKindsRaw and 1 != 0) 0 else null,
+            if (hiddenKindsRaw and 2 != 0) 1 else null
+        )
+    }
+    val hiddenTypes = remember(hiddenTypesRaw) {
+        if (hiddenTypesRaw.isEmpty()) emptySet()
+        else hiddenTypesRaw.split('\u0000').filter { it.isNotEmpty() }.toSet()
+    }
+    /* Counts come from the pool the list actually draws from (the settings
+     * "only raw records" switch already applied), never from the filtered
+     * result, so the numbers do not move while the user ticks boxes. */
+    val filterPool = remember(records, version, showRawOnly) {
+        if (showRawOnly) records else records.filter { !it.isRawOnly }
+    }
+    val kindCounts = remember(filterPool) {
+        listOf(
+            "列车预警" to filterPool.count { it.kind == RailRecord.Kind.LBJ },
+            "车次号校核" to filterPool.count { it.kind == RailRecord.Kind.TDCS }
+        )
+    }
+    val typeCounts = remember(filterPool) {
+        filterPool.groupingBy { it.filterType }.eachCount().toList()
+            .sortedWith(
+                compareBy<Pair<String, Int>>(
+                    { it.first == RECORD_TYPE_OTHER },
+                    { -it.second },
+                    { it.first }
+                )
+            )
+    }
+    val clearRecordFilter: () -> Unit = {
+        hiddenKindsRaw = 0
+        hiddenTypesRaw = ""
+    }
     /* Hoisted out of RailListSub: switching tabs disposes the list, and a
      * local counter made the last card flash again on every return. */
     var flashedSeq by remember { mutableIntStateOf(0) }
@@ -1023,7 +1074,31 @@ private fun RailScreen(
                     containerColor = Color.White,
                     contentColor = MaterialTheme.colorScheme.primary
                 ) {
-                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("记录") })
+                    /* The 记录 tab is also the filter entry: from another tab
+                     * it just switches, while tapping it again (already
+                     * selected) pops the arrow and opens the sheet. */
+                    Tab(
+                        selected = tab == 0,
+                        onClick = {
+                            if (tab == 0) filterOpen = true else tab = 0
+                        },
+                        text = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("记录")
+                                if (tab == 0) {
+                                    Icon(
+                                        Icons.Filled.ArrowDropDown,
+                                        contentDescription = "筛选记录",
+                                        tint = if (hiddenKinds.isEmpty() &&
+                                            hiddenTypes.isEmpty()
+                                        ) Color(0xFF90A4AE)
+                                        else MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    )
                     Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("地图") })
                     Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("设置") })
                 }
@@ -1041,6 +1116,9 @@ private fun RailScreen(
                     records = records,
                     version = version,
                     showRawOnly = showRawOnly,
+                    hiddenKinds = hiddenKinds,
+                    hiddenTypes = hiddenTypes,
+                    onClearFilter = clearRecordFilter,
                     lastAdded = lastAdded,
                     flashedSeq = flashedSeq,
                     onFlashed = { flashedSeq = it },
@@ -1129,6 +1207,25 @@ private fun RailScreen(
             }
         }
     }
+
+    if (filterOpen) {
+        RecordFilterSheet(
+            kindCounts = kindCounts,
+            typeCounts = typeCounts,
+            hiddenKinds = hiddenKinds,
+            hiddenTypes = hiddenTypes,
+            onClear = {
+                clearRecordFilter()
+                filterOpen = false
+            },
+            onApply = { kinds, types ->
+                hiddenKindsRaw = (if (0 in kinds) 1 else 0) or (if (1 in kinds) 2 else 0)
+                hiddenTypesRaw = types.joinToString("\u0000")
+                filterOpen = false
+            },
+            onDismiss = { filterOpen = false }
+        )
+    }
 }
 
 @Composable
@@ -1148,11 +1245,128 @@ private fun LinkDot(state: LinkState) {
     )
 }
 
+/** 车次类型 the list could not derive (military blocks, half-merged pages). */
+private const val RECORD_TYPE_OTHER = "未分类"
+
+/** Filter category of a record: its 车次类型, or 未分类 when it has none. */
+private val RailRecord.filterType: String
+    get() = trainType.ifEmpty { RECORD_TYPE_OTHER }
+
+/**
+ * Bottom sheet behind the 记录 tab's arrow.  条件1 is the record kind
+ * (列车预警 / 车次号校核), 条件2 the 车次类别; both groups are multi-select and
+ * the two groups AND together, while inside a group keeping any item passes.
+ * Ticks are a draft - 确认 applies them, 清除筛选 resets and applies at once.
+ */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun RecordFilterSheet(
+    kindCounts: List<Pair<String, Int>>,
+    typeCounts: List<Pair<String, Int>>,
+    hiddenKinds: Set<Int>,
+    hiddenTypes: Set<String>,
+    onClear: () -> Unit,
+    onApply: (Set<Int>, Set<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var draftKinds by remember { mutableStateOf(hiddenKinds) }
+    var draftTypes by remember { mutableStateOf(hiddenTypes) }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Color.White
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp)
+        ) {
+            Text("筛选记录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                "两组条件同时满足；同组内可多选，取消勾选即隐藏该类别。",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.outline,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+            Text(
+                "记录类型",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFF37474F),
+                modifier = Modifier.padding(top = 14.dp, bottom = 2.dp)
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                kindCounts.forEachIndexed { idx, (label, count) ->
+                    FilterChip(
+                        selected = idx !in draftKinds,
+                        onClick = {
+                            draftKinds =
+                                if (idx in draftKinds) draftKinds - idx else draftKinds + idx
+                        },
+                        label = { Text("$label ($count)", fontSize = 12.sp) },
+                        enabled = count > 0
+                    )
+                }
+            }
+            Text(
+                "车次类别",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFF37474F),
+                modifier = Modifier.padding(top = 14.dp, bottom = 2.dp)
+            )
+            if (typeCounts.isEmpty()) {
+                Text(
+                    "当前没有记录",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.outline
+                )
+            } else {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 300.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        typeCounts.forEach { (label, count) ->
+                            val hidden = label in draftTypes
+                            FilterChip(
+                                selected = !hidden,
+                                onClick = {
+                                    draftTypes =
+                                        if (hidden) draftTypes - label else draftTypes + label
+                                },
+                                label = { Text("$label ($count)", fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                }
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = onClear) { Text("清除筛选") }
+                Spacer(Modifier.weight(1f))
+                Button(onClick = { onApply(draftKinds, draftTypes) }) { Text("确认") }
+            }
+        }
+    }
+}
+
 @Composable
 private fun RailListSub(
     records: List<RailRecord>,
     version: Int,
     showRawOnly: Boolean,
+    hiddenKinds: Set<Int>,
+    hiddenTypes: Set<String>,
+    onClearFilter: () -> Unit,
     lastAdded: Int,
     flashedSeq: Int,
     onFlashed: (Int) -> Unit,
@@ -1173,8 +1387,18 @@ private fun RailListSub(
      * place again. */
     /* userFix.timeMs is a key so a fix that arrives after the cards were
      * built recomposes the list and the per-card distance appears. */
-    val visible = remember(records, version, showRawOnly, userFix?.timeMs) {
+    val base = remember(records, version, showRawOnly, userFix?.timeMs) {
         if (showRawOnly) records else records.filter { !it.isRawOnly }
+    }
+    /* The sheet's two groups AND together.  Hidden sets rather than chosen
+     * sets: a 车次类别 that first appears after the filter was set is still
+     * shown instead of being silently swallowed by a stale selection. */
+    val visible = remember(base, hiddenKinds, hiddenTypes) {
+        if (hiddenKinds.isEmpty() && hiddenTypes.isEmpty()) base
+        else base.filter { r ->
+            (if (r.kind == RailRecord.Kind.LBJ) 0 else 1) !in hiddenKinds &&
+                r.filterType !in hiddenTypes
+        }
     }
     /* Two flashes on the card that just appeared.  A page that merges into an
      * existing card does not change lastAdded, so the list stays put.  The
@@ -1205,6 +1429,30 @@ private fun RailListSub(
         }
     }
     Column(Modifier.fillMaxSize()) {
+        /* A quiet strip so a filtered list never looks like lost records. */
+        if (visible.size != base.size) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFFEFF4FA))
+                    .clickable(onClick = onClearFilter)
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "筛选：显示 ${visible.size} / ${base.size} 条",
+                    fontSize = 11.sp,
+                    color = Color(0xFF37474F)
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "清除筛选",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
         Box(Modifier.fillMaxWidth().weight(1f)) {
             if (visible.isEmpty()) {
                 Column(
@@ -1219,14 +1467,20 @@ private fun RailListSub(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        if (records.isEmpty()) {
-                            "暂无列车预警/车次号校核记录\n连接蓝牙或 USB 后实时出现"
-                        } else {
-                            "仅原始码记录已隐藏\n可在设置中打开"
+                        when {
+                            base.isNotEmpty() ->
+                                "没有符合筛选条件的记录\n点“记录”标签的 ▾ 可调整筛选"
+                            records.isEmpty() ->
+                                "暂无列车预警/车次号校核记录\n连接蓝牙或 USB 后实时出现"
+                            else -> "仅原始码记录已隐藏\n可在设置中打开"
                         },
                         color = MaterialTheme.colorScheme.outline,
                         style = MaterialTheme.typography.bodyMedium
                     )
+                    if (base.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedButton(onClick = onClearFilter) { Text("清除筛选") }
+                    }
                 }
             } else {
                 LazyColumn(
