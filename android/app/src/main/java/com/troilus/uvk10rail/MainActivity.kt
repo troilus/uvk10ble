@@ -80,6 +80,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderColors
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -873,50 +875,34 @@ private fun RailScreen(
     val debug by RailDebug.state.collectAsState()
     var mapCenter by remember { mutableStateOf<MapCenter?>(null) }
     var centerSeq by remember { mutableIntStateOf(0) }
-    /* Record filter.  Hoisted here (and saveable) so switching tabs or
-     * rotating keeps it, but a cold start goes back to "show everything".
-     * The saved values are primitives on purpose - a Set is not bundle
-     * saveable: bits 0/1 hide 列车预警 / 车次号校核, hiddenTypesRaw is a
-     * '\u0000'-joined list of 车次类型.  Hidden sets (not chosen sets) are
-     * stored so a category that appears later is still visible. */
+    /* Record filter, include semantics: nothing ticked = no condition = the
+     * whole list, each group is an OR inside itself and the two groups AND.
+     * Hoisted here (and saveable) so switching tabs or rotating keeps it, but
+     * a cold start goes back to "nothing selected".  The saved values are
+     * primitives on purpose - a Set is not bundle saveable: bits 0/1 are
+     * 列车预警 / 车次号校核, selTypesRaw is a '\u0000'-joined 车次类别 list. */
     var filterOpen by rememberSaveable { mutableStateOf(false) }
-    var hiddenKindsRaw by rememberSaveable { mutableIntStateOf(0) }
-    var hiddenTypesRaw by rememberSaveable { mutableStateOf("") }
-    val hiddenKinds = remember(hiddenKindsRaw) {
+    var selKindsRaw by rememberSaveable { mutableIntStateOf(0) }
+    var selTypesRaw by rememberSaveable { mutableStateOf("") }
+    val selKinds = remember(selKindsRaw) {
         setOfNotNull(
-            if (hiddenKindsRaw and 1 != 0) 0 else null,
-            if (hiddenKindsRaw and 2 != 0) 1 else null
+            if (selKindsRaw and 1 != 0) 0 else null,
+            if (selKindsRaw and 2 != 0) 1 else null
         )
     }
-    val hiddenTypes = remember(hiddenTypesRaw) {
-        if (hiddenTypesRaw.isEmpty()) emptySet()
-        else hiddenTypesRaw.split('\u0000').filter { it.isNotEmpty() }.toSet()
+    val selTypes = remember(selTypesRaw) {
+        if (selTypesRaw.isEmpty()) emptySet()
+        else selTypesRaw.split('\u0000').filter { it.isNotEmpty() }.toSet()
     }
-    /* Counts come from the pool the list actually draws from (the settings
-     * "only raw records" switch already applied), never from the filtered
-     * result, so the numbers do not move while the user ticks boxes. */
+    /* The pool the list draws from (the settings "only raw records" switch
+     * already applied).  The sheet renders chip counts from it live, using
+     * its own draft ticks, so a tick updates the other group's numbers. */
     val filterPool = remember(records, version, showRawOnly) {
         if (showRawOnly) records else records.filter { !it.isRawOnly }
     }
-    val kindCounts = remember(filterPool) {
-        listOf(
-            "列车预警" to filterPool.count { it.kind == RailRecord.Kind.LBJ },
-            "车次号校核" to filterPool.count { it.kind == RailRecord.Kind.TDCS }
-        )
-    }
-    val typeCounts = remember(filterPool) {
-        filterPool.groupingBy { it.filterType }.eachCount().toList()
-            .sortedWith(
-                compareBy<Pair<String, Int>>(
-                    { it.first == RECORD_TYPE_OTHER },
-                    { -it.second },
-                    { it.first }
-                )
-            )
-    }
     val clearRecordFilter: () -> Unit = {
-        hiddenKindsRaw = 0
-        hiddenTypesRaw = ""
+        selKindsRaw = 0
+        selTypesRaw = ""
     }
     /* Hoisted out of RailListSub: switching tabs disposes the list, and a
      * local counter made the last card flash again on every return. */
@@ -1089,8 +1075,8 @@ private fun RailScreen(
                                     Icon(
                                         Icons.Filled.ArrowDropDown,
                                         contentDescription = "筛选记录",
-                                        tint = if (hiddenKinds.isEmpty() &&
-                                            hiddenTypes.isEmpty()
+                                        tint = if (selKinds.isEmpty() &&
+                                            selTypes.isEmpty()
                                         ) Color(0xFF90A4AE)
                                         else MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(18.dp)
@@ -1116,8 +1102,8 @@ private fun RailScreen(
                     records = records,
                     version = version,
                     showRawOnly = showRawOnly,
-                    hiddenKinds = hiddenKinds,
-                    hiddenTypes = hiddenTypes,
+                    selKinds = selKinds,
+                    selTypes = selTypes,
                     onClearFilter = clearRecordFilter,
                     lastAdded = lastAdded,
                     flashedSeq = flashedSeq,
@@ -1210,17 +1196,16 @@ private fun RailScreen(
 
     if (filterOpen) {
         RecordFilterSheet(
-            kindCounts = kindCounts,
-            typeCounts = typeCounts,
-            hiddenKinds = hiddenKinds,
-            hiddenTypes = hiddenTypes,
+            pool = filterPool,
+            initialKinds = selKinds,
+            initialTypes = selTypes,
             onClear = {
                 clearRecordFilter()
                 filterOpen = false
             },
             onApply = { kinds, types ->
-                hiddenKindsRaw = (if (0 in kinds) 1 else 0) or (if (1 in kinds) 2 else 0)
-                hiddenTypesRaw = types.joinToString("\u0000")
+                selKindsRaw = (if (0 in kinds) 1 else 0) or (if (1 in kinds) 2 else 0)
+                selTypesRaw = types.joinToString("\u0000")
                 filterOpen = false
             },
             onDismiss = { filterOpen = false }
@@ -1252,26 +1237,70 @@ private const val RECORD_TYPE_OTHER = "未分类"
 private val RailRecord.filterType: String
     get() = trainType.ifEmpty { RECORD_TYPE_OTHER }
 
+/** 条件1 items.  The index is what gets saved, so keep the order stable. */
+private val RECORD_KIND_LABELS = listOf("列车预警", "车次号校核")
+
+/** 0 = 列车预警 (LBJ), 1 = 车次号校核 (TDCS). */
+private fun recordKindIndex(r: RailRecord): Int =
+    if (r.kind == RailRecord.Kind.LBJ) 0 else 1
+
 /**
  * Bottom sheet behind the 记录 tab's arrow.  条件1 is the record kind
- * (列车预警 / 车次号校核), 条件2 the 车次类别; both groups are multi-select and
- * the two groups AND together, while inside a group keeping any item passes.
- * Ticks are a draft - 确认 applies them, 清除筛选 resets and applies at once.
+ * (列车预警 / 车次号校核), 条件2 the 车次类别.  Nothing ticked means "no
+ * condition" - the whole list; ticking narrows it, each group is an OR inside
+ * itself and the two groups AND.  Chip counts are faceted: one group's numbers
+ * follow the draft ticks of the other group, so they always say what that chip
+ * would show.  Chips with no records are hidden, unless they are ticked (a
+ * ticked one must stay visible to stay untickable by hand).
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun RecordFilterSheet(
-    kindCounts: List<Pair<String, Int>>,
-    typeCounts: List<Pair<String, Int>>,
-    hiddenKinds: Set<Int>,
-    hiddenTypes: Set<String>,
+    pool: List<RailRecord>,
+    initialKinds: Set<Int>,
+    initialTypes: Set<String>,
     onClear: () -> Unit,
     onApply: (Set<Int>, Set<String>) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var draftKinds by remember { mutableStateOf(hiddenKinds) }
-    var draftTypes by remember { mutableStateOf(hiddenTypes) }
+    var draftKinds by remember { mutableStateOf(initialKinds) }
+    var draftTypes by remember { mutableStateOf(initialTypes) }
+
+    /* 记录类型 ignores its own ticks but follows the 类别 ticks; the 类别
+     * counts do the opposite. */
+    val kindRows = remember(pool, draftTypes) {
+        RECORD_KIND_LABELS.mapIndexed { idx, label ->
+            Triple(
+                idx,
+                label,
+                pool.count {
+                    recordKindIndex(it) == idx &&
+                        (draftTypes.isEmpty() || it.filterType in draftTypes)
+                }
+            )
+        }
+    }
+    val typeRows = remember(pool, draftKinds, draftTypes) {
+        val rows = pool
+            .filter { draftKinds.isEmpty() || recordKindIndex(it) in draftKinds }
+            .groupingBy { it.filterType }
+            .eachCount()
+            .toList()
+            .filter { (label, count) -> count > 0 || label in draftTypes }
+            .sortedWith(
+                compareBy<Pair<String, Int>>(
+                    { it.first == RECORD_TYPE_OTHER },
+                    { -it.second },
+                    { it.first }
+                )
+            )
+            .toMutableList()
+        /* A ticked 类别 whose kind selection left it empty keeps a (0) row;
+         * otherwise the only way to drop it would be 清除筛选. */
+        for (t in draftTypes) if (rows.none { it.first == t }) rows.add(t to 0)
+        rows
+    }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -1285,7 +1314,7 @@ private fun RecordFilterSheet(
         ) {
             Text("筛选记录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
             Text(
-                "两组条件同时满足；同组内可多选，取消勾选即隐藏该类别。",
+                "不选为全部，选中只看这些；同组多选为“或”，两组之间同时满足。",
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.outline,
                 modifier = Modifier.padding(top = 2.dp)
@@ -1297,17 +1326,26 @@ private fun RecordFilterSheet(
                 color = Color(0xFF37474F),
                 modifier = Modifier.padding(top = 14.dp, bottom = 2.dp)
             )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                kindCounts.forEachIndexed { idx, (label, count) ->
-                    FilterChip(
-                        selected = idx !in draftKinds,
-                        onClick = {
-                            draftKinds =
-                                if (idx in draftKinds) draftKinds - idx else draftKinds + idx
-                        },
-                        label = { Text("$label ($count)", fontSize = 12.sp) },
-                        enabled = count > 0
-                    )
+            if (kindRows.none { it.third > 0 || it.first in draftKinds }) {
+                Text(
+                    "当前没有记录",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.outline
+                )
+            } else {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    kindRows.forEach { (idx, label, count) ->
+                        val selected = idx in draftKinds
+                        if (count == 0 && !selected) return@forEach
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                draftKinds =
+                                    if (selected) draftKinds - idx else draftKinds + idx
+                            },
+                            label = { Text("$label ($count)", fontSize = 12.sp) }
+                        )
+                    }
                 }
             }
             Text(
@@ -1317,7 +1355,7 @@ private fun RecordFilterSheet(
                 color = Color(0xFF37474F),
                 modifier = Modifier.padding(top = 14.dp, bottom = 2.dp)
             )
-            if (typeCounts.isEmpty()) {
+            if (typeRows.isEmpty()) {
                 Text(
                     "当前没有记录",
                     fontSize = 11.sp,
@@ -1331,13 +1369,14 @@ private fun RecordFilterSheet(
                         .verticalScroll(rememberScrollState())
                 ) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        typeCounts.forEach { (label, count) ->
-                            val hidden = label in draftTypes
+                        typeRows.forEach { (label, count) ->
+                            val selected = label in draftTypes
                             FilterChip(
-                                selected = !hidden,
+                                selected = selected,
                                 onClick = {
                                     draftTypes =
-                                        if (hidden) draftTypes - label else draftTypes + label
+                                        if (selected) draftTypes - label
+                                        else draftTypes + label
                                 },
                                 label = { Text("$label ($count)", fontSize = 12.sp) }
                             )
@@ -1364,8 +1403,8 @@ private fun RailListSub(
     records: List<RailRecord>,
     version: Int,
     showRawOnly: Boolean,
-    hiddenKinds: Set<Int>,
-    hiddenTypes: Set<String>,
+    selKinds: Set<Int>,
+    selTypes: Set<String>,
     onClearFilter: () -> Unit,
     lastAdded: Int,
     flashedSeq: Int,
@@ -1390,14 +1429,13 @@ private fun RailListSub(
     val base = remember(records, version, showRawOnly, userFix?.timeMs) {
         if (showRawOnly) records else records.filter { !it.isRawOnly }
     }
-    /* The sheet's two groups AND together.  Hidden sets rather than chosen
-     * sets: a 车次类别 that first appears after the filter was set is still
-     * shown instead of being silently swallowed by a stale selection. */
-    val visible = remember(base, hiddenKinds, hiddenTypes) {
-        if (hiddenKinds.isEmpty() && hiddenTypes.isEmpty()) base
+    /* Include semantics: an empty group imposes no condition, so the default
+     * list is everything; the two groups AND together. */
+    val visible = remember(base, selKinds, selTypes) {
+        if (selKinds.isEmpty() && selTypes.isEmpty()) base
         else base.filter { r ->
-            (if (r.kind == RailRecord.Kind.LBJ) 0 else 1) !in hiddenKinds &&
-                r.filterType !in hiddenTypes
+            (selKinds.isEmpty() || recordKindIndex(r) in selKinds) &&
+                (selTypes.isEmpty() || r.filterType in selTypes)
         }
     }
     /* Two flashes on the card that just appeared.  A page that merges into an
@@ -2529,6 +2567,7 @@ private fun SettingsSub(
                         onValueChange = { onTextScale(it) },
                         valueRange = 0.5f..1.5f,
                         steps = 19,
+                        colors = blueSliderColors(),
                         modifier = Modifier.padding(top = 6.dp)
                     )
                     Row(
@@ -2587,6 +2626,7 @@ private fun SettingsSub(
                         onValueChange = { onLabelSize(it.roundToInt().toFloat()) },
                         valueRange = 8f..20f,
                         steps = 11,
+                        colors = blueSliderColors(),
                         modifier = Modifier.padding(top = 6.dp)
                     )
                     Row(
@@ -3064,15 +3104,41 @@ private val BlueWhiteScheme = lightColorScheme(
     onPrimaryContainer = Color(0xFF0D3C7A),
     secondary = Color(0xFF4A6FA5),
     onSecondary = Color.White,
+    /* FilterChip's selected fill and Slider's inactive track both come from
+     * secondaryContainer; the Material default is lavender, which is the
+     * purple the blue-white theme kept showing. */
+    secondaryContainer = Color(0xFFD6E4FF),
+    onSecondaryContainer = Color(0xFF0D3C7A),
+    tertiary = Color(0xFF4C6A85),
+    onTertiary = Color.White,
     background = Color(0xFFF7F9FC),
     onBackground = Color(0xFF1A1C1E),
     surface = Color.White,
     onSurface = Color(0xFF1A1C1E),
     surfaceVariant = Color(0xFFEDF2F9),
     onSurfaceVariant = Color(0xFF44546A),
+    surfaceTint = Color(0xFF1565C0),
+    /* Dialogs, sheets and menus paint with the surface container ramp, whose
+     * defaults are also purple-tinted. */
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Color(0xFFF7F9FC),
+    surfaceContainer = Color(0xFFF1F5FA),
+    surfaceContainerHigh = Color(0xFFEDF2F9),
+    surfaceContainerHighest = Color(0xFFE7EEF7),
     outline = Color(0xFF8FA3B8),
+    outlineVariant = Color(0xFFD8E2EE),
     error = Color(0xFFB3261E),
     onError = Color.White
+)
+
+@Composable
+private fun blueSliderColors(): SliderColors = SliderDefaults.colors(
+    thumbColor = Color(0xFF1565C0),
+    activeTrackColor = Color(0xFF1565C0),
+    activeTickColor = Color.White,
+    /* The Material default here is lavender; keep both settings sliders blue. */
+    inactiveTrackColor = Color(0xFFD6E4FF),
+    inactiveTickColor = Color(0xFF7FA6D6)
 )
 
 @Composable
