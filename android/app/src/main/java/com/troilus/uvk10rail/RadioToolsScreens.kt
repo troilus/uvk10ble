@@ -78,7 +78,8 @@ private fun readUri(context: Context, uri: Uri): ByteArray? = try {
 }
 
 private fun writeUri(context: Context, uri: Uri, bytes: ByteArray): Boolean = try {
-    context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: false
+    val out = context.contentResolver.openOutputStream(uri) ?: return false
+    out.use { it.write(bytes) }
     true
 } catch (_: Exception) {
     false
@@ -215,8 +216,9 @@ internal fun FirmwareToolsScreen(
         progress = null
         scope.launch {
             try {
-                val l = if (link.isOpen) link else {
+                val l: RadioToolLink = if (link.isOpen) link else {
                     withContext(Dispatchers.IO) { openToolLink(link, device, onPrepare) }
+                    link
                 }
                 info = "已连接：${link.version}（${familyTitle(link.firmwareFamily)}）"
                 message = withContext(Dispatchers.IO) { block(l) }
@@ -388,8 +390,8 @@ private fun flashRegion(
 ): String {
     /* The smallest region that fits: an 8x8 font (65,424 B) also fits the
      * 16x16 area, but it belongs at its own base. */
-    val (base, _) = regions.filter { image.size <= it.second }.
-        minByOrNull { it.second }
+    val (base, _) = regions.filter { image.size <= it.second }
+        .minByOrNull { it.second }
         ?: throw IllegalStateException("文件 ${image.size} 字节，超出可写区域")
     val sectors = (image.size + 0xFFF) / 0x1000
     for (i in 0 until sectors) {
@@ -686,8 +688,9 @@ internal fun RadioSettingsScreen(
         error = null
         scope.launch {
             try {
-                val l = if (link.isOpen) link else {
+                val l: RadioToolLink = if (link.isOpen) link else {
                     withContext(Dispatchers.IO) { openToolLink(link, device, onPrepare) }
+                    link
                 }
                 info = "已连接：${link.version}（${familyTitle(link.firmwareFamily)}）"
                 withContext(Dispatchers.IO) { block(l) }
@@ -919,8 +922,11 @@ internal fun ChannelEditorScreen(
                 )
             }
         } else {
+            /* Attribute bytes first (2 KB for 1024 channels), then only the
+             * programmed slots need a record + name read. */
+            val attrs = l.readEeprom(chanModel.attrBase, count * asz)
             for (i in 0 until count) {
-                val attr = l.readEeprom(chanModel.attrBase + i * asz, asz)
+                val attr = attrs.copyOfRange(i * asz, (i + 1) * asz)
                 val band = if (asz == 1) {
                     attr[0].toInt() and 7
                 } else {
@@ -934,7 +940,7 @@ internal fun ChannelEditorScreen(
                     attr
                 )
                 if (chanModel.isValid(ch)) list.add(ch)
-                if (i % 64 == 0) message = "读取中… ${i + 1}/$count"
+                if (list.size % 16 == 0) message = "读取中… ${i + 1}/$count"
             }
         }
         channels = list
@@ -948,8 +954,9 @@ internal fun ChannelEditorScreen(
         error = null
         scope.launch {
             try {
-                val l = if (link.isOpen) link else {
+                val l: RadioToolLink = if (link.isOpen) link else {
                     withContext(Dispatchers.IO) { openToolLink(link, device, onPrepare) }
+                    link
                 }
                 info = "已连接：${link.version}（${familyTitle(link.firmwareFamily)}）"
                 withContext(Dispatchers.IO) { block(l) }
