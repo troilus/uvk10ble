@@ -14,27 +14,24 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -53,14 +50,15 @@ import kotlinx.coroutines.delay
  * 时刻/经由信息 — the cr.xanyi.eu.org lookup pages inside the companion app.
  *
  * Everything is answered from the trains.db that the 设置 page downloads
- * (routes.js + meta.js); no network is touched here.  Three modes:
- *   车次  substring on the train number, tap opens the full timetable
- *   车站  substring on the station name, tap lists every train calling there
- *   线路  substring on the line name, tap lists the trains running over it
+ * (routes.js + meta.js); no network is touched here.  One search box covers
+ * all three kinds and the result list is grouped:
+ *   车次  number substring (aliases/number-change codes included)
+ *   车站  station-name substring, opens every train calling there
+ *   线路  line-name substring, opens the trains running over it
  *
- * The station/line lists come from the stop_index / line_index tables that
- * TrainRepository.buildIndexes() fills at update time (or lazily once after
- * the schema upgrade).
+ * The page stack lives in MainActivity (train/station/line), so the top-bar
+ * back arrow and the system back key pop one card at a time instead of
+ * leaving the whole screen.
  */
 
 private const val LOOKUP_BLUE = 0xFF1565C0
@@ -71,52 +69,34 @@ private const val LOOKUP_MUTED = 0xFF546E7A
 internal fun TrainLookupScreen(
     trainRepo: TrainRepository,
     status: TrainDataStatus,
-    onUpdate: () -> Unit
+    onUpdate: () -> Unit,
+    trainNo: String,
+    stationIdx: Int,
+    stationName: String,
+    lineIdx: Int,
+    lineName: String,
+    onOpenTrain: (String) -> Unit,
+    onOpenStation: (Int, String) -> Unit,
+    onOpenLine: (Int, String) -> Unit
 ) {
-    /* Page stack: the list first, then at most one of train/station/line.
-     * Opening a train from a station keeps the station, so back returns there. */
-    var mode by rememberSaveable { mutableIntStateOf(0) }
     var query by rememberSaveable { mutableStateOf("") }
-    var trainNo by rememberSaveable { mutableStateOf("") }
-    var stationIdx by rememberSaveable { mutableIntStateOf(-1) }
-    var stationName by rememberSaveable { mutableStateOf("") }
-    var lineIdx by rememberSaveable { mutableIntStateOf(-1) }
-    var lineName by rememberSaveable { mutableStateOf("") }
-
-    val hasData = status.version.isNotEmpty()
-
     when {
-        trainNo.isNotEmpty() -> TrainLookupTrainPage(
-            trainRepo = trainRepo,
-            no = trainNo,
-            onBack = { trainNo = "" }
-        )
+        trainNo.isNotEmpty() -> TrainLookupTrainPage(trainRepo, trainNo)
         stationIdx >= 0 -> TrainLookupStationPage(
-            trainRepo = trainRepo,
-            idx = stationIdx,
-            name = stationName,
-            onBack = { stationIdx = -1; stationName = "" },
-            onOpenTrain = { trainNo = it }
+            trainRepo, stationIdx, stationName, onOpenTrain
         )
         lineIdx >= 0 -> TrainLookupLinePage(
-            trainRepo = trainRepo,
-            idx = lineIdx,
-            name = lineName,
-            onBack = { lineIdx = -1; lineName = "" },
-            onOpenTrain = { trainNo = it }
+            trainRepo, lineIdx, lineName, onOpenTrain
         )
         else -> TrainLookupSearchPage(
             trainRepo = trainRepo,
-            hasData = hasData,
             status = status,
-            mode = mode,
             query = query,
-            onMode = { mode = it },
             onQuery = { query = it },
             onUpdate = onUpdate,
-            onOpenTrain = { trainNo = it },
-            onOpenStation = { idx, name -> stationIdx = idx; stationName = name },
-            onOpenLine = { idx, name -> lineIdx = idx; lineName = name }
+            onOpenTrain = onOpenTrain,
+            onOpenStation = onOpenStation,
+            onOpenLine = onOpenLine
         )
     }
 }
@@ -124,11 +104,8 @@ internal fun TrainLookupScreen(
 @Composable
 private fun TrainLookupSearchPage(
     trainRepo: TrainRepository,
-    hasData: Boolean,
     status: TrainDataStatus,
-    mode: Int,
     query: String,
-    onMode: (Int) -> Unit,
     onQuery: (String) -> Unit,
     onUpdate: () -> Unit,
     onOpenTrain: (String) -> Unit,
@@ -139,10 +116,10 @@ private fun TrainLookupSearchPage(
     var stations by remember { mutableStateOf<List<StationSummary>>(emptyList()) }
     var lines by remember { mutableStateOf<List<LineSummary>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
+    val hasData = status.version.isNotEmpty()
 
-    LaunchedEffect(mode, query, hasData) {
-        if (!hasData) return@LaunchedEffect
-        if (query.isBlank()) {
+    LaunchedEffect(query, hasData) {
+        if (!hasData || query.isBlank()) {
             trains = emptyList()
             stations = emptyList()
             lines = emptyList()
@@ -151,23 +128,9 @@ private fun TrainLookupSearchPage(
         }
         searching = true
         delay(220)
-        when (mode) {
-            1 -> {
-                stations = trainRepo.searchStations(query)
-                lines = emptyList()
-                trains = emptyList()
-            }
-            2 -> {
-                lines = trainRepo.searchLines(query)
-                stations = emptyList()
-                trains = emptyList()
-            }
-            else -> {
-                trains = trainRepo.searchTrains(query)
-                stations = emptyList()
-                lines = emptyList()
-            }
-        }
+        trains = trainRepo.searchTrains(query)
+        stations = trainRepo.searchStations(query)
+        lines = trainRepo.searchLines(query)
         searching = false
     }
 
@@ -177,26 +140,11 @@ private fun TrainLookupSearchPage(
                 value = query,
                 onValueChange = onQuery,
                 singleLine = true,
-                placeholder = {
-                    Text(
-                        when (mode) {
-                            1 -> "输入车站名，如 北京"
-                            2 -> "输入线路名，如 京沪"
-                            else -> "输入车次，如 V996"
-                        },
-                        fontSize = 14.sp
-                    )
-                },
+                placeholder = { Text("车次 / 车站 / 线路，如 V996、北京、京沪", fontSize = 14.sp) },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)
             )
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                LookupModeChip("车次", mode == 0) { onMode(0) }
-                LookupModeChip("车站", mode == 1) { onMode(1) }
-                LookupModeChip("线路", mode == 2) { onMode(2) }
-            }
         }
 
         if (!hasData) {
@@ -211,7 +159,10 @@ private fun TrainLookupSearchPage(
 
         if (searching) {
             Box(Modifier.fillMaxWidth().padding(top = 24.dp), Alignment.Center) {
-                CircularProgressIndicator(Modifier.width(26.dp).height(26.dp), strokeWidth = 2.dp)
+                CircularProgressIndicator(
+                    Modifier.width(26.dp).height(26.dp),
+                    strokeWidth = 2.dp
+                )
             }
             return@Column
         }
@@ -228,11 +179,34 @@ private fun TrainLookupSearchPage(
             return@Column
         }
 
-        when (mode) {
-            1 -> LookupResultList(
-                empty = stations.isEmpty(),
-                emptyText = "没有匹配的车站"
-            ) {
+        if (trains.isEmpty() && stations.isEmpty() && lines.isEmpty()) {
+            Box(Modifier.fillMaxWidth().padding(top = 32.dp), Alignment.Center) {
+                Text(
+                    "没有找到“$query”",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.outline
+                )
+            }
+            return@Column
+        }
+
+        LazyColumn(Modifier.fillMaxSize()) {
+            if (trains.isNotEmpty()) {
+                item { LookupSection("车次", trains.size) }
+                items(trains, key = { "t${it.no}" }) { t ->
+                    LookupRow(
+                        title = if (t.label.isNotEmpty() && t.label != t.no) t.label else t.no,
+                        trailing = null,
+                        detail = listOfNotNull(
+                            t.from.takeIf { it.isNotEmpty() && it != "?" }
+                                ?.let { "$it → ${t.to}" },
+                            t.no.takeIf { it != t.label }
+                        ).joinToString(" · ")
+                    ) { onOpenTrain(t.no) }
+                }
+            }
+            if (stations.isNotEmpty()) {
+                item { LookupSection("车站", stations.size) }
                 items(stations, key = { "s${it.idx}" }) { s ->
                     LookupRow(
                         title = s.name,
@@ -241,10 +215,8 @@ private fun TrainLookupSearchPage(
                     ) { onOpenStation(s.idx, s.name) }
                 }
             }
-            2 -> LookupResultList(
-                empty = lines.isEmpty(),
-                emptyText = "没有匹配的线路"
-            ) {
+            if (lines.isNotEmpty()) {
+                item { LookupSection("线路", lines.size) }
                 items(lines, key = { "l${it.idx}" }) { l ->
                     LookupRow(
                         title = l.name,
@@ -253,41 +225,22 @@ private fun TrainLookupSearchPage(
                     ) { onOpenLine(l.idx, l.name) }
                 }
             }
-            else -> LookupResultList(
-                empty = trains.isEmpty(),
-                emptyText = "没有匹配的车次"
-            ) {
-                items(trains, key = { "t${it.no}" }) { t ->
-                    LookupRow(
-                        title = if (t.label.isNotEmpty() && t.label != t.no) t.label else t.no,
-                        trailing = null,
-                        detail = listOfNotNull(
-                            t.from.takeIf { it.isNotEmpty() && it != "?" }?.let {
-                                "$it → ${t.to}"
-                            },
-                            t.no.takeIf { it != t.label }
-                        ).joinToString(" · ")
-                    ) { onOpenTrain(t.no) }
-                }
-            }
         }
     }
 }
 
 @Composable
-private fun LookupResultList(
-    empty: Boolean,
-    emptyText: String,
-    content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit
-) {
-    if (empty) {
-        Box(Modifier.fillMaxWidth().padding(top = 32.dp), Alignment.Center) {
-            Text(emptyText, fontSize = 13.sp, color = MaterialTheme.colorScheme.outline)
-        }
-        return
-    }
-    LazyColumn(Modifier.fillMaxSize()) {
-        content()
+private fun LookupSection(title: String, count: Int) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(Color(0xFFF4F7FB))
+            .padding(horizontal = 14.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(LOOKUP_BLUE))
+        Spacer(Modifier.width(6.dp))
+        Text("$count", fontSize = 11.sp, color = MaterialTheme.colorScheme.outline)
     }
 }
 
@@ -326,30 +279,7 @@ private fun LookupRow(
                 modifier = Modifier.padding(start = 14.dp, end = 14.dp).padding(bottom = 8.dp)
             )
         }
-        Box(
-            Modifier.fillMaxWidth().height(1.dp).background(Color(LOOKUP_BORDER))
-        )
-    }
-}
-
-@Composable
-private fun LookupModeChip(text: String, selected: Boolean, onClick: () -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = if (selected) Color(0xFFE3F2FD) else Color.White,
-        border = BorderStroke(
-            1.dp,
-            if (selected) Color(LOOKUP_BLUE) else Color(LOOKUP_BORDER)
-        ),
-        modifier = Modifier.clickable(onClick = onClick)
-    ) {
-        Text(
-            text,
-            Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) Color(LOOKUP_BLUE) else Color(LOOKUP_MUTED)
-        )
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Color(LOOKUP_BORDER)))
     }
 }
 
@@ -379,53 +309,7 @@ private fun LookupHintCard(
 }
 
 @Composable
-private fun LookupPageHeader(
-    title: String,
-    subtitle: String?,
-    onBack: () -> Unit
-) {
-    Column(Modifier.fillMaxWidth().background(Color.White)) {
-        Row(
-            Modifier.fillMaxWidth().padding(start = 4.dp, end = 14.dp, top = 4.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(
-                    Icons.Filled.ArrowBack,
-                    contentDescription = "返回",
-                    tint = Color(LOOKUP_BLUE)
-                )
-            }
-            Column(Modifier.weight(1f)) {
-                Text(
-                    title,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color(LOOKUP_BLUE),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (subtitle != null) {
-                    Text(
-                        subtitle,
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.outline,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Color(LOOKUP_BORDER)))
-    }
-}
-
-@Composable
-private fun TrainLookupTrainPage(
-    trainRepo: TrainRepository,
-    no: String,
-    onBack: () -> Unit
-) {
+private fun TrainLookupTrainPage(trainRepo: TrainRepository, no: String) {
     var info by remember(no) { mutableStateOf<TrainInfo?>(null) }
     var loading by remember(no) { mutableStateOf(true) }
     LaunchedEffect(no) {
@@ -433,18 +317,19 @@ private fun TrainLookupTrainPage(
         info = trainRepo.byNumber(no)
         loading = false
     }
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        LookupPageHeader(
-            title = info?.pair?.label?.takeIf { it.isNotEmpty() } ?: no,
-            subtitle = info?.let { "${it.from} → ${it.to} · 全程 ${it.totalKm} km" },
-            onBack = onBack
-        )
-        if (loading) {
-            Box(Modifier.fillMaxWidth().padding(top = 28.dp), Alignment.Center) {
-                CircularProgressIndicator(Modifier.width(26.dp).height(26.dp), strokeWidth = 2.dp)
-            }
-            return@Column
+    if (loading) {
+        Box(Modifier.fillMaxSize().padding(top = 28.dp), Alignment.Center) {
+            CircularProgressIndicator(Modifier.width(26.dp).height(26.dp), strokeWidth = 2.dp)
         }
+        return
+    }
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp)
+    ) {
         val detail = info
         if (detail == null) {
             LookupHintCard(
@@ -455,21 +340,14 @@ private fun TrainLookupTrainPage(
             )
             return@Column
         }
-        Column(
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(12.dp)
+        Card(
+            shape = RoundedCornerShape(12.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            border = BorderStroke(1.dp, Color(LOOKUP_BORDER))
         ) {
-            Card(
-                shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                border = BorderStroke(1.dp, Color(LOOKUP_BORDER))
-            ) {
-                Column(Modifier.padding(12.dp)) {
-                    /* No card here, so there is no "current km" to highlight. */
-                    TrainDetailSection(detail, -1)
-                }
+            Column(Modifier.padding(12.dp)) {
+                /* No card here, so there is no "current km" to highlight. */
+                TrainDetailSection(detail, -1)
             }
         }
     }
@@ -480,7 +358,6 @@ private fun TrainLookupStationPage(
     trainRepo: TrainRepository,
     idx: Int,
     name: String,
-    onBack: () -> Unit,
     onOpenTrain: (String) -> Unit
 ) {
     var rows by remember(idx) { mutableStateOf<List<StationTrain>>(emptyList()) }
@@ -490,65 +367,58 @@ private fun TrainLookupStationPage(
         rows = trainRepo.stationTrains(idx)
         loading = false
     }
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        LookupPageHeader(
-            title = name,
-            subtitle = if (loading) "读取中…" else "${rows.size} 趟车经过本站",
-            onBack = onBack
+    if (loading) {
+        Box(Modifier.fillMaxSize().padding(top = 28.dp), Alignment.Center) {
+            CircularProgressIndicator(Modifier.width(26.dp).height(26.dp), strokeWidth = 2.dp)
+        }
+        return
+    }
+    if (rows.isEmpty()) {
+        LookupHintCard(
+            title = "没有经过本站的车次",
+            body = "车站索引里没有 $name 的记录，可能这版数据还没有收录。",
+            action = null,
+            onAction = null
         )
-        if (loading) {
-            Box(Modifier.fillMaxWidth().padding(top = 28.dp), Alignment.Center) {
-                CircularProgressIndicator(Modifier.width(26.dp).height(26.dp), strokeWidth = 2.dp)
-            }
-            return@Column
-        }
-        if (rows.isEmpty()) {
-            LookupHintCard(
-                title = "没有经过本站的车次",
-                body = "车站索引里没有 $name 的记录，可能这版数据还没有收录。",
-                action = null,
-                onAction = null
-            )
-            return@Column
-        }
-        LazyColumn(Modifier.fillMaxSize()) {
-            items(rows, key = { "${it.no}-${it.km}" }) { r ->
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { onOpenTrain(r.no) }
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            if (r.label.isNotEmpty()) r.label else r.no,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            "${r.from} → ${r.to}",
-                            fontSize = 11.sp,
-                            color = Color(LOOKUP_MUTED),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text(
-                            "${fmtTrainMin(r.arr)} / ${fmtTrainMin(r.dep)}",
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                        Text(
-                            "${r.km} km",
-                            fontSize = 10.sp,
-                            color = MaterialTheme.colorScheme.outline
-                        )
-                    }
+        return
+    }
+    LazyColumn(Modifier.fillMaxSize()) {
+        items(rows, key = { "${it.no}-${it.km}" }) { r ->
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenTrain(r.no) }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (r.label.isNotEmpty()) r.label else r.no,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "${r.from} → ${r.to}",
+                        fontSize = 11.sp,
+                        color = Color(LOOKUP_MUTED),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
-                Box(Modifier.fillMaxWidth().height(1.dp).background(Color(LOOKUP_BORDER)))
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        "${fmtTrainMin(r.arr)} / ${fmtTrainMin(r.dep)}",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        "${r.km} km",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                }
             }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Color(LOOKUP_BORDER)))
         }
     }
 }
@@ -558,7 +428,6 @@ private fun TrainLookupLinePage(
     trainRepo: TrainRepository,
     idx: Int,
     name: String,
-    onBack: () -> Unit,
     onOpenTrain: (String) -> Unit
 ) {
     var rows by remember(idx) { mutableStateOf<List<LineTrain>>(emptyList()) }
@@ -568,59 +437,52 @@ private fun TrainLookupLinePage(
         rows = trainRepo.lineTrains(idx)
         loading = false
     }
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        LookupPageHeader(
-            title = name,
-            subtitle = if (loading) "读取中…" else "${rows.size} 趟车经过这条线路",
-            onBack = onBack
+    if (loading) {
+        Box(Modifier.fillMaxSize().padding(top = 28.dp), Alignment.Center) {
+            CircularProgressIndicator(Modifier.width(26.dp).height(26.dp), strokeWidth = 2.dp)
+        }
+        return
+    }
+    if (rows.isEmpty()) {
+        LookupHintCard(
+            title = "没有这条线路的车次",
+            body = "线路索引里没有 $name 的记录，可能这版数据还没有收录。",
+            action = null,
+            onAction = null
         )
-        if (loading) {
-            Box(Modifier.fillMaxWidth().padding(top = 28.dp), Alignment.Center) {
-                CircularProgressIndicator(Modifier.width(26.dp).height(26.dp), strokeWidth = 2.dp)
-            }
-            return@Column
-        }
-        if (rows.isEmpty()) {
-            LookupHintCard(
-                title = "没有这条线路的车次",
-                body = "线路索引里没有 $name 的记录，可能这版数据还没有收录。",
-                action = null,
-                onAction = null
-            )
-            return@Column
-        }
-        LazyColumn(Modifier.fillMaxSize()) {
-            items(rows, key = { "${it.no}-${it.km}" }) { r ->
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { onOpenTrain(r.no) }
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            if (r.label.isNotEmpty()) r.label else r.no,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            "${r.from} → ${r.to}",
-                            fontSize = 11.sp,
-                            color = Color(LOOKUP_MUTED),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+        return
+    }
+    LazyColumn(Modifier.fillMaxSize()) {
+        items(rows, key = { "${it.no}-${it.km}" }) { r ->
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenTrain(r.no) }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
                     Text(
-                        "${r.km}–${r.toKm} km",
-                        fontSize = 10.sp,
-                        color = MaterialTheme.colorScheme.outline,
-                        fontFamily = FontFamily.Monospace
+                        if (r.label.isNotEmpty()) r.label else r.no,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "${r.from} → ${r.to}",
+                        fontSize = 11.sp,
+                        color = Color(LOOKUP_MUTED),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                Box(Modifier.fillMaxWidth().height(1.dp).background(Color(LOOKUP_BORDER)))
+                Text(
+                    "${r.km}–${r.toKm} km",
+                    fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.outline,
+                    fontFamily = FontFamily.Monospace
+                )
             }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Color(LOOKUP_BORDER)))
         }
     }
 }

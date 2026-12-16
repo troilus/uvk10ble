@@ -224,13 +224,14 @@ class TrainRepository(context: Context) {
         queryTrain(rdb, base, st, ln, code, if (pairBase == null) base else "")
     }
 
-    /** 车次号搜索（子串匹配，忽略大小写）。 */
+    /** 车次号搜索（子串匹配，忽略大小写）。真实车次号和别名/换车次对的
+     *  对侧号码都能命中：V997 返回基准车次 V996，标签仍是 V996/V997。 */
     suspend fun searchTrains(query: String): List<TrainSummary> =
         withContext(Dispatchers.IO) {
             val q = query.trim().uppercase(Locale.US)
             if (q.isEmpty()) return@withContext emptyList()
             ensureIndexes()
-            val out = ArrayList<TrainSummary>()
+            val out = LinkedHashMap<String, TrainSummary>()
             try {
                 db.readableDatabase.rawQuery(
                     "SELECT no, label, from_name, to_name FROM train_summary " +
@@ -238,18 +239,36 @@ class TrainRepository(context: Context) {
                     arrayOf("%$q%")
                 ).use { c ->
                     while (c.moveToNext()) {
-                        out.add(
-                            TrainSummary(
-                                c.getString(0),
-                                c.getString(1) ?: "",
-                                c.getString(2) ?: "",
-                                c.getString(3) ?: ""
-                            )
+                        val no = c.getString(0)
+                        out[no] = TrainSummary(
+                            no,
+                            c.getString(1) ?: "",
+                            c.getString(2) ?: "",
+                            c.getString(3) ?: ""
+                        )
+                    }
+                }
+                db.readableDatabase.rawQuery(
+                    "SELECT c.base, c.label, IFNULL(ts.label,''), " +
+                        "IFNULL(ts.from_name,''), IFNULL(ts.to_name,'') " +
+                        "FROM code_summary c LEFT JOIN train_summary ts ON ts.no = c.base " +
+                        "WHERE c.code LIKE ? LIMIT 200",
+                    arrayOf("%$q%")
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val base = c.getString(0) ?: continue
+                        if (out.containsKey(base)) continue
+                        val baseLabel = c.getString(2) ?: ""
+                        val label = c.getString(1)?.takeIf { it.isNotEmpty() }
+                            ?: baseLabel.takeIf { it.isNotEmpty() }
+                            ?: base
+                        out[base] = TrainSummary(
+                            base, label, c.getString(3) ?: "", c.getString(4) ?: ""
                         )
                     }
                 }
             } catch (_: Exception) { }
-            out
+            out.values.toList()
         }
 
     /** 车站名搜索（汉字子串匹配）。 */
@@ -406,6 +425,7 @@ class TrainRepository(context: Context) {
         dbw.delete("train_summary", null, null)
         dbw.delete("stop_index", null, null)
         dbw.delete("line_index", null, null)
+        dbw.delete("code_summary", null, null)
 
         val labels = HashMap<String, String>()
         dbw.rawQuery("SELECT no, data FROM pairs", null).use { c ->
@@ -528,6 +548,26 @@ class TrainRepository(context: Context) {
                 stmtLn.bindLong(2, idx.toLong())
                 stmtLn.executeUpdateDelete()
             }
+        }
+
+        /* Alias and number-change codes feed the 车次 search: V997 has no
+         * route of its own, it must resolve to V996 and show V996/V997. */
+        val stmtCode = dbw.compileStatement(
+            "INSERT OR REPLACE INTO code_summary(code, base, label) VALUES(?,?,?)"
+        )
+        fun addCode(code: String?, base: String?) {
+            if (code.isNullOrEmpty() || base.isNullOrEmpty()) return
+            stmtCode.clearBindings()
+            stmtCode.bindString(1, code)
+            stmtCode.bindString(2, base)
+            stmtCode.bindString(3, labels[base] ?: "")
+            stmtCode.executeInsert()
+        }
+        dbw.rawQuery("SELECT alias, base FROM aliases", null).use { c ->
+            while (c.moveToNext()) addCode(c.getString(0), c.getString(1))
+        }
+        dbw.rawQuery("SELECT code, base FROM pair_codes", null).use { c ->
+            while (c.moveToNext()) addCode(c.getString(0), c.getString(1))
         }
     }
 
@@ -1247,7 +1287,7 @@ class TrainRepository(context: Context) {
     }
 
     private class TrainDb(context: Context) :
-        SQLiteOpenHelper(context, "trains.db", null, 4) {
+        SQLiteOpenHelper(context, "trains.db", null, 5) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("CREATE TABLE routes(no TEXT PRIMARY KEY, data TEXT NOT NULL)")
             db.execSQL("CREATE TABLE times(no TEXT PRIMARY KEY, data TEXT NOT NULL)")
@@ -1283,6 +1323,12 @@ class TrainRepository(context: Context) {
                 )
             }
             if (oldVersion < 4) createIndexTables(db)
+            if (oldVersion < 5) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS code_summary(code TEXT PRIMARY KEY, " +
+                        "base TEXT, label TEXT)"
+                )
+            }
         }
 
         /** 车站/线路查询用的倒排表（由 TrainRepository.buildIndexes 填充）。 */
@@ -1309,6 +1355,10 @@ class TrainRepository(context: Context) {
                 "CREATE TABLE IF NOT EXISTS line_summary(idx INTEGER PRIMARY KEY, " +
                     "name TEXT, trains INTEGER, stations INTEGER, km INTEGER)"
             )
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS code_summary(code TEXT PRIMARY KEY, " +
+                    "base TEXT, label TEXT)"
+            )
         }
     }
 
@@ -1316,6 +1366,6 @@ class TrainRepository(context: Context) {
         const val ROUTES_URL = "https://cr.xanyi.eu.org/routes.js.gz"
         const val META_URL = "https://cr.xanyi.eu.org/meta.js.gz"
         /** Bump when buildIndexes() changes layout, forces a one-time rebuild. */
-        const val INDEX_VERSION = "1"
+        const val INDEX_VERSION = "2"
     }
 }

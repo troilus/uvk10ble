@@ -88,6 +88,7 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderColors
@@ -333,6 +334,7 @@ class MainActivity : ComponentActivity() {
                 val notifyEnabled by settings.notifyEnabled.collectAsState()
                 val notifyNewOnly by settings.notifyNewOnly.collectAsState()
                 val notifyPerm by notifyPermission.collectAsState()
+                val radioModel by settings.radioModel.collectAsState()
                 val fix by location.fix.collectAsState()
                 val checking by checkingUpdate
 
@@ -348,6 +350,7 @@ class MainActivity : ComponentActivity() {
                     notifyEnabled = notifyEnabled,
                     notifyNewOnly = notifyNewOnly,
                     notifyPermission = notifyPerm,
+                    radioModel = radioModel,
                     checkingUpdate = checking,
                     bleDevices = scannedDevices.toList(),
                     usbDevices = usbDevices.toList(),
@@ -374,6 +377,7 @@ class MainActivity : ComponentActivity() {
                     onToggleDebug = { settings.setShowDebug(it) },
                     onToggleNotify = ::requestNotify,
                     onToggleNotifyNewOnly = { settings.setNotifyNewOnly(it) },
+                    onRadioModel = { settings.setRadioModel(it) },
                     onLabelSize = { settings.setMapLabelSizeSp(it) },
                     onTextScale = { settings.setMapTextScale(it) },
                     onCheckUpdate = { checkForUpdate(manual = true) },
@@ -849,6 +853,7 @@ private fun RailScreen(
     notifyEnabled: Boolean,
     notifyNewOnly: Boolean,
     notifyPermission: Boolean,
+    radioModel: String,
     checkingUpdate: Boolean,
     bleDevices: List<Pair<String, BluetoothDevice>>,
     usbDevices: List<UsbDevice>,
@@ -869,6 +874,7 @@ private fun RailScreen(
     onToggleDebug: (Boolean) -> Unit,
     onToggleNotify: (Boolean) -> Unit,
     onToggleNotifyNewOnly: (Boolean) -> Unit,
+    onRadioModel: (String) -> Unit,
     onLabelSize: (Float) -> Unit,
     onTextScale: (Float) -> Unit,
     onCheckUpdate: () -> Unit,
@@ -1062,18 +1068,49 @@ private fun RailScreen(
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     var screen by rememberSaveable { mutableStateOf("main") }
+    /* 时刻经由信息 page stack: the list, then at most one card.  Hoisted here
+     * so the top-bar arrow and the system back key pop one level at a time
+     * instead of leaving the whole screen. */
+    var lookupTrain by rememberSaveable { mutableStateOf("") }
+    var lookupStationIdx by rememberSaveable { mutableIntStateOf(-1) }
+    var lookupStationName by rememberSaveable { mutableStateOf("") }
+    var lookupLineIdx by rememberSaveable { mutableIntStateOf(-1) }
+    var lookupLineName by rememberSaveable { mutableStateOf("") }
+    val lookupPageOpen = lookupTrain.isNotEmpty() ||
+        lookupStationIdx >= 0 || lookupLineIdx >= 0
+    val closeLookupPage: () -> Unit = {
+        when {
+            lookupTrain.isNotEmpty() -> lookupTrain = ""
+            lookupStationIdx >= 0 -> {
+                lookupStationIdx = -1
+                lookupStationName = ""
+            }
+            else -> {
+                lookupLineIdx = -1
+                lookupLineName = ""
+            }
+        }
+    }
+    val goBack: () -> Unit = {
+        when {
+            drawerState.isOpen -> scope.launch { drawerState.close() }
+            screen == "lookup" && lookupPageOpen -> closeLookupPage()
+            else -> screen = "main"
+        }
+    }
     val radioVersion = (linkState as? LinkState.Connected)?.version ?: ""
     /* The map is a native View painted above the Compose canvas, so blank it
      * while the end drawer is open instead of letting the tiles cover it. */
     val mapCovered = drawerState.isOpen && screen == "main" && tab == 1
 
-    BackHandler(enabled = drawerState.isOpen || screen != "main") {
-        if (drawerState.isOpen) scope.launch { drawerState.close() } else screen = "main"
-    }
+    BackHandler(enabled = drawerState.isOpen || screen != "main") { goBack() }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         ModalNavigationDrawer(
             drawerState = drawerState,
+            /* Only the ☰ button opens the drawer; the swipe gesture is off
+             * so the map and the lists can be swiped without side effects. */
+            gesturesEnabled = false,
             drawerContent = {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                     ModalDrawerSheet(
@@ -1109,9 +1146,18 @@ private fun RailScreen(
                             TopAppBar(
                                 title = {
                                     Text(
-                                        when (screen) {
-                                            "lookup" -> "时刻经由信息"
-                                            "settings" -> "设置"
+                                        when {
+                                            screen == "lookup" && lookupTrain.isNotEmpty() ->
+                                                trainRepo.identity(lookupTrain).label
+                                            screen == "lookup" && lookupStationIdx >= 0 ->
+                                                lookupStationName
+                                            screen == "lookup" && lookupLineIdx >= 0 ->
+                                                lookupLineName
+                                            screen == "lookup" -> "时刻经由信息"
+                                            screen == "settings" -> "设置"
+                                            screen == "tools" -> "固件工具"
+                                            screen == "channels" -> "频率编辑器"
+                                            screen == "radioset" -> "电台设置"
                                             else -> "LBJ固件伴侣"
                                         },
                                         fontWeight = FontWeight.SemiBold
@@ -1119,7 +1165,7 @@ private fun RailScreen(
                                 },
                                 navigationIcon = {
                                     if (screen != "main") {
-                                        IconButton(onClick = { screen = "main" }) {
+                                        IconButton(onClick = goBack) {
                                             Icon(
                                                 Icons.Filled.ArrowBack,
                                                 contentDescription = "返回",
@@ -1134,14 +1180,18 @@ private fun RailScreen(
                                 ),
                                 actions = {
                                     LinkDot(linkState)
-                                    IconButton(
-                                        onClick = { scope.launch { drawerState.open() } }
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.Menu,
-                                            contentDescription = "菜单",
-                                            tint = Color(0xFF1565C0)
-                                        )
+                                    /* The hamburger belongs to the two main
+                                     * tabs only; sub screens go back with ←. */
+                                    if (screen == "main") {
+                                        IconButton(
+                                            onClick = { scope.launch { drawerState.open() } }
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.Menu,
+                                                contentDescription = "菜单",
+                                                tint = Color(0xFF1565C0)
+                                            )
+                                        }
                                     }
                                 }
                             )
@@ -1196,10 +1246,30 @@ private fun RailScreen(
                 "lookup" -> TrainLookupScreen(
                     trainRepo = trainRepo,
                     status = trainStatus,
-                    onUpdate = { scope.launch { trainRepo.update() } }
+                    onUpdate = { scope.launch { trainRepo.update() } },
+                    trainNo = lookupTrain,
+                    stationIdx = lookupStationIdx,
+                    stationName = lookupStationName,
+                    lineIdx = lookupLineIdx,
+                    lineName = lookupLineName,
+                    onOpenTrain = { lookupTrain = it },
+                    onOpenStation = { idx, name ->
+                        lookupLineIdx = -1
+                        lookupLineName = ""
+                        lookupStationIdx = idx
+                        lookupStationName = name
+                    },
+                    onOpenLine = { idx, name ->
+                        lookupStationIdx = -1
+                        lookupStationName = ""
+                        lookupLineIdx = idx
+                        lookupLineName = name
+                    }
                 )
                 "settings" -> SettingsSub(
                     linkState = linkState,
+                    radioModel = radioModel,
+                    onRadioModel = onRadioModel,
                     showRawOnly = showRawOnly,
                     railOverlay = railOverlay,
                     showDebug = showDebug,
@@ -1375,6 +1445,23 @@ private fun DrawerItem(
             unselectedIconColor = Color(0xFF78909C)
         )
     )
+}
+
+@Composable
+private fun RadioModelChoice(label: String, sub: String, selected: Boolean, onSelect: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onSelect)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        RadioButton(selected = selected, onClick = onSelect)
+        Column {
+            Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text(sub, fontSize = 11.sp, color = MaterialTheme.colorScheme.outline)
+        }
+    }
 }
 
 @Composable
@@ -2543,6 +2630,7 @@ private fun SettingsSub(
     notifyEnabled: Boolean,
     notifyNewOnly: Boolean,
     notifyPermission: Boolean,
+    radioModel: String,
     checkingUpdate: Boolean,
     onOpenBle: () -> Unit,
     onOpenUsb: () -> Unit,
@@ -2552,6 +2640,7 @@ private fun SettingsSub(
     onToggleDebug: (Boolean) -> Unit,
     onToggleNotify: (Boolean) -> Unit,
     onToggleNotifyNewOnly: (Boolean) -> Unit,
+    onRadioModel: (String) -> Unit,
     onTestNotify: () -> Unit,
     trainStatus: TrainDataStatus,
     onUpdateTrainData: () -> Unit,
@@ -2583,6 +2672,38 @@ private fun SettingsSub(
         Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item { SectionTitle("机型") }
+        item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text("电台机型", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "固件工具、频率编辑器、电台设置按机型使用不同地址，" +
+                            "未选择时这三个工具不可用。",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                    RadioModelChoice("K5/K6 V1", "K5 V1 · K 头写频线", radioModel == "v1") {
+                        onRadioModel("v1")
+                    }
+                    RadioModelChoice("K1 / K5/K6 V3", "K1、K5/K6 V3 · Type-C 或 K 头", radioModel == "k1v3") {
+                        onRadioModel("k1v3")
+                    }
+                    if (radioModel.isEmpty()) {
+                        Text(
+                            "未选择机型：固件工具 / 频率编辑器 / 电台设置 暂不可用",
+                            fontSize = 11.sp,
+                            color = Color(0xFFC62828),
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
         item { SectionTitle("连接") }
         val linkError = linkState as? LinkState.Error
         if (linkError != null) {

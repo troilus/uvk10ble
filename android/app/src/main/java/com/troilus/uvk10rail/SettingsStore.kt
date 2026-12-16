@@ -83,6 +83,19 @@ class SettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_NOTIFY_NEW_ONLY, value).apply()
     }
 
+    /** 机型："" 未选择, "v1" = K5/K6 V1, "k1v3" = K1 / K5/K6 V3.
+     *  The writing tools (固件工具 / 频率编辑器 / 电台设置) refuse to run
+     *  until this is set, because every address and record layout depends on
+     *  it. */
+    private val _radioModel = MutableStateFlow(prefs.getString(KEY_RADIO_MODEL, "") ?: "")
+    val radioModel: StateFlow<String> = _radioModel
+
+    fun setRadioModel(value: String) {
+        val v = if (value == "v1" || value == "k1v3") value else ""
+        _radioModel.value = v
+        prefs.edit().putString(KEY_RADIO_MODEL, v).apply()
+    }
+
     private companion object {
         const val KEY_SHOW_RAW_ONLY = "show_raw_only"
         const val KEY_RAIL_OVERLAY = "rail_overlay"
@@ -91,5 +104,6 @@ class SettingsStore(context: Context) {
         const val KEY_MAP_TEXT_SCALE = "map_text_scale"
         const val KEY_NOTIFY_ENABLED = "notify_enabled"
         const val KEY_NOTIFY_NEW_ONLY = "notify_new_only"
+        const val KEY_RADIO_MODEL = "radio_model"
     }
 }
