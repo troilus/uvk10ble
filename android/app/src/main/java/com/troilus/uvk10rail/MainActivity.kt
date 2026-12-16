@@ -875,6 +875,7 @@ private fun RailScreen(
     val listState = rememberLazyListState()
     val trainStatus by trainRepo.status.collectAsState()
     val trainDataVersion = trainStatus.updatedAt
+    val identityRev by trainRepo.identityRev.collectAsState()
     val expandedCards = remember { mutableStateMapOf<String, Boolean>() }
     val scope = rememberCoroutineScope()
     /* Map date: default today; switching tabs keeps the chosen day. */
@@ -1056,19 +1057,21 @@ private fun RailScreen(
                         val lon = rec.longitude
                         if (lat != null && lon != null) {
                             val cardDay = localDayEpoch(rec.timeMs)
+                            val ident = trainRepo.identity(rec.displayTrain)
                             /* The marker for a train carries its newest fix on
                              * that day, so center there, not on an older card
                              * of the same train (or a newer card from another
-                             * day).  Highlight the train as well. */
+                             * day).  Multi-number trains (V996/V997) are one
+                             * map track, so match by canonical key. */
                             val newest = records
                                 .filter {
-                                    it.displayTrain == rec.displayTrain &&
+                                    trainRepo.identity(it.displayTrain).key == ident.key &&
                                         it.latitude != null && it.longitude != null &&
                                         !it.isRawOnly && it.displayTrain != "--" &&
                                         localDayEpoch(it.timeMs) == cardDay
                                 }
                                 .maxByOrNull { it.timeMs }
-                            MapCameraState.selectedTrain = rec.displayTrain
+                            MapCameraState.selectedTrain = ident.label
                             mapDayEpoch = cardDay
                             centerSeq += 1
                             mapCenter = MapCenter(
@@ -1084,6 +1087,8 @@ private fun RailScreen(
                 1 -> RailMapSub(
                     records = records,
                     version = version,
+                    trainRepo = trainRepo,
+                    identityRev = identityRev,
                     selectedDayEpoch = mapDayEpoch,
                     onDayChange = { mapDayEpoch = it },
                     centerRequest = mapCenter,
@@ -1605,9 +1610,35 @@ private fun TrainDetailSection(info: TrainInfo, rec: RailRecord) {
     val here = remember(info, "${rec.kind}|${rec.km}|${rec.kmPost}|${rec.sessKm}") {
         currentStopIndex(info, rec)
     }
+    val pair = info.pair
+    val hasCode = pair != null && pair.chg.isNotEmpty() && pair.codes.isNotEmpty()
+    /* Same per-stop code rule as the web: a change station shows old/new and
+     * switches the current code; every other station shows the current code. */
+    val codeText = remember(info) {
+        if (!hasCode) emptyList()
+        else {
+            val p = pair!!
+            val out = arrayOfNulls<String>(info.stops.size)
+            var cur = p.start.coerceIn(0, p.codes.lastIndex)
+            val chgAt = p.chg.toMap()
+            for (i in info.stops.indices) {
+                val nxt = chgAt[i]
+                if (nxt != null) {
+                    val n = if (nxt in p.codes.indices) nxt else cur
+                    out[i] = "${p.codes[cur]}/${p.codes[n]}"
+                    cur = n
+                } else {
+                    out[i] = p.codes[cur]
+                }
+            }
+            out.toList()
+        }
+    }
+    val revSet = remember(info) { pair?.rev ?: emptySet() }
+    val title = pair?.label?.takeIf { it.isNotEmpty() } ?: info.no
     Column(Modifier.fillMaxWidth().padding(top = 2.dp)) {
         Text(
-            "${info.no} · ${info.from} → ${info.to}",
+            "$title · ${info.from} → ${info.to}",
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold
         )
@@ -1621,7 +1652,7 @@ private fun TrainDetailSection(info: TrainInfo, rec: RailRecord) {
             info.model.takeIf { it.isNotEmpty() }?.let { "车型 $it" },
             info.bureau.takeIf { it.isNotEmpty() }?.let { "担当 $it" },
             info.eat.takeIf { it.isNotEmpty() }?.let { "餐车 $it" },
-            info.aliasOf.takeIf { it.isNotEmpty() }?.let { "同 $it" }
+            info.aliasOf.takeIf { it.isNotEmpty() && pair == null }?.let { "同 $it" }
         ).joinToString(" · ")
         if (meta.isNotEmpty()) {
             Text(
@@ -1638,7 +1669,20 @@ private fun TrainDetailSection(info: TrainInfo, rec: RailRecord) {
                 color = MaterialTheme.colorScheme.outline
             )
         }
+        if (hasCode) {
+            Text(
+                "车次列在变号站显示 旧号/新号，调 为调向站。",
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.outline,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
         Spacer(Modifier.height(4.dp))
+        val stationWeight = if (hasCode) 1.1f else 1.25f
+        val lineWeight = if (hasCode) 0.9f else 1f
+        val timeWidth = if (hasCode) 80.dp else 88.dp
+        val kmWidth = if (hasCode) 40.dp else 44.dp
+        val codeWidth = 64.dp
         Row(
             Modifier.fillMaxWidth().padding(vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -1648,19 +1692,25 @@ private fun TrainDetailSection(info: TrainInfo, rec: RailRecord) {
                 color = MaterialTheme.colorScheme.outline
             )
             Text(
-                "站", Modifier.weight(1.25f), fontSize = 10.sp,
+                "站", Modifier.weight(stationWeight), fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.outline
+            )
+            if (hasCode) {
+                Text(
+                    "车次", Modifier.width(codeWidth), fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.outline
+                )
+            }
+            Text(
+                "到 / 发", Modifier.width(timeWidth), fontSize = 10.sp,
                 color = MaterialTheme.colorScheme.outline
             )
             Text(
-                "到 / 发", Modifier.width(88.dp), fontSize = 10.sp,
+                "km", Modifier.width(kmWidth), fontSize = 10.sp,
                 color = MaterialTheme.colorScheme.outline
             )
             Text(
-                "km", Modifier.width(44.dp), fontSize = 10.sp,
-                color = MaterialTheme.colorScheme.outline
-            )
-            Text(
-                "线路", Modifier.weight(1f), fontSize = 10.sp,
+                "线路", Modifier.weight(lineWeight), fontSize = 10.sp,
                 color = MaterialTheme.colorScheme.outline
             )
         }
@@ -1694,31 +1744,61 @@ private fun TrainDetailSection(info: TrainInfo, rec: RailRecord) {
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.outline
                     )
+                    Row(
+                        Modifier.weight(stationWeight),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            s.name,
+                            Modifier.weight(1f, fill = false),
+                            fontSize = 11.sp,
+                            fontWeight = if (highlight) FontWeight.SemiBold
+                            else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (i in revSet) {
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                "调",
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFEA580C),
+                                modifier = Modifier
+                                    .background(Color(0xFFFFF7ED), RoundedCornerShape(3.dp))
+                                    .border(1.dp, Color(0xFFFED7AA), RoundedCornerShape(3.dp))
+                                    .padding(horizontal = 3.dp)
+                            )
+                        }
+                    }
+                    if (hasCode) {
+                        Text(
+                            codeText.getOrNull(i) ?: "",
+                            Modifier.width(codeWidth),
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Text(
-                        s.name,
-                        Modifier.weight(1.25f),
-                        fontSize = 11.sp,
-                        fontWeight = if (highlight) FontWeight.SemiBold
-                        else FontWeight.Normal,
+                        "${fmtTrainMin(s.arr)} / ${fmtTrainMin(s.dep)}",
+                        Modifier.width(timeWidth),
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        "${fmtTrainMin(s.arr)} / ${fmtTrainMin(s.dep)}",
-                        Modifier.width(88.dp),
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Text(
                         "${s.km}",
-                        Modifier.width(44.dp),
+                        Modifier.width(kmWidth),
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.outline
                     )
                     Text(
                         s.line.substringBefore('/').ifEmpty { "—" },
-                        Modifier.weight(1f),
+                        Modifier.weight(lineWeight),
                         fontSize = 10.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -1839,6 +1919,8 @@ private fun railFields(rec: RailRecord): List<RailField> {
 private fun RailMapSub(
     records: List<RailRecord>,
     version: Int,
+    trainRepo: TrainRepository,
+    identityRev: Long,
     selectedDayEpoch: Long,
     onDayChange: (Long) -> Unit,
     centerRequest: MapCenter?,
@@ -1865,7 +1947,7 @@ private fun RailMapSub(
     }
     val todayEpoch = LocalDate.now().toEpochDay()
     var dayRecenterSeq by remember { mutableIntStateOf(0) }
-    val tracks = remember(records, version, dayStart, dayEnd) {
+    val tracks = remember(records, version, dayStart, dayEnd, identityRev) {
         records.filter {
             it.timeMs in dayStart until dayEnd &&
                 it.kind == RailRecord.Kind.LBJ &&
@@ -1874,9 +1956,9 @@ private fun RailMapSub(
                  * (the borrow from the session is display-only).  Plot only
                  * records with a real number; raw-only cards never get a dot. */
                 !it.isRawOnly && it.displayTrain != "--"
-        }.groupBy { it.displayTrain }.map { (no, list) ->
+        }.groupBy { trainRepo.identity(it.displayTrain).key }.map { (key, list) ->
             RailMapView.TrainTrack(
-                no,
+                trainRepo.identity(key).label,
                 list.sortedBy { it.timeMs }.map {
                     RailMapView.Fix(it.latitude!!, it.longitude!!, it.timeMs)
                 }

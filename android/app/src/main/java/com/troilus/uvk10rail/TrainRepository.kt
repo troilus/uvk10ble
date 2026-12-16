@@ -41,6 +41,23 @@ data class TrainStop(
     val dep: Int?
 )
 
+/** Number-change pair from routes.js `pairs`: the train's codes and the
+ *  stations where the displayed code changes / reverses direction. */
+data class TrainPair(
+    val label: String,
+    val codes: List<String>,
+    val start: Int,
+    val chg: List<Pair<Int, Int>>,
+    val rev: Set<Int>
+)
+
+/** Canonical train key and display label, used to merge aliases and
+ *  number-change codes (V996/V997) into one map track. */
+data class TrainIdentity(
+    val key: String,
+    val label: String
+)
+
 data class TrainInfo(
     val no: String,
     val from: String,
@@ -52,6 +69,8 @@ data class TrainInfo(
     val bureau: String,
     val eat: String,
     val stops: List<TrainStop>,
+    /** Per-stop code switching / reversal data for multi-number trains. */
+    val pair: TrainPair? = null,
     /** Non-empty when this number is an alias of a number-change pair. */
     val aliasOf: String = ""
 )
@@ -87,12 +106,20 @@ class TrainRepository(context: Context) {
 
     @Volatile private var stations: List<String>? = null
     @Volatile private var lines: List<String>? = null
+    /** code -> canonical train key + display label (V997 -> V996 / V996/V997). */
+    @Volatile private var identities: Map<String, TrainIdentity>? = null
 
     private val _status = MutableStateFlow(TrainDataStatus())
     val status: StateFlow<TrainDataStatus> = _status.asStateFlow()
+    /** Bumped whenever the in-memory identity map is (re)loaded. */
+    private val _identityRev = MutableStateFlow(0L)
+    val identityRev: StateFlow<Long> = _identityRev.asStateFlow()
 
     init {
-        scope.launch { loadStatusFromDb() }
+        scope.launch {
+            loadStatusFromDb()
+            loadIdentities()
+        }
     }
 
     fun close() {
@@ -119,11 +146,13 @@ class TrainRepository(context: Context) {
             cache.put(info.no, info)
             return info
         }
-        /* Number-change pairs (V996/V997) only have one side in routes.dat;
-         * routes.js carries the alias map from t.i. */
+        /* Number-change codes only have one side in routes; routes.js carries
+         * pairs (codes -> base) and the legacy alias map from t.i. */
         for (k in keys) {
-            val base = queryAlias(readable, k) ?: continue
-            val info = queryTrain(readable, base, st, ln, k, base) ?: continue
+            val pairBase = queryPairBase(readable, k)
+            val base = pairBase ?: queryAlias(readable, k) ?: continue
+            val alias = if (pairBase == null) base else ""
+            val info = queryTrain(readable, base, st, ln, k, alias) ?: continue
             cache.put(k, info)
             return info
         }
@@ -133,6 +162,14 @@ class TrainRepository(context: Context) {
     private fun queryAlias(db: SQLiteDatabase, alias: String): String? {
         db.rawQuery(
             "SELECT base FROM aliases WHERE alias = ?", arrayOf(alias)
+        ).use { c ->
+            return if (c.moveToFirst()) c.getString(0) else null
+        }
+    }
+
+    private fun queryPairBase(db: SQLiteDatabase, code: String): String? {
+        db.rawQuery(
+            "SELECT base FROM pair_codes WHERE code = ?", arrayOf(code)
         ).use { c ->
             return if (c.moveToFirst()) c.getString(0) else null
         }
@@ -234,7 +271,57 @@ class TrainRepository(context: Context) {
                 bureau = bureau,
                 eat = eat,
                 stops = stops,
+                pair = queryPair(db, key),
                 aliasOf = aliasOf
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun queryPair(db: SQLiteDatabase, key: String): TrainPair? {
+        db.rawQuery(
+            "SELECT data FROM pairs WHERE no = ?", arrayOf(key)
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            return parsePair(c.getString(0))
+        }
+    }
+
+    private fun parsePair(json: String): TrainPair? {
+        return try {
+            val root = JSONObject(json)
+            val label = root.optString("label", "")
+            val vars = root.optJSONArray("vars") ?: return null
+            if (vars.length() == 0) return null
+            val v = vars.optJSONObject(0) ?: return null
+            val codesArr = v.optJSONArray("codes") ?: return null
+            val codes = ArrayList<String>(codesArr.length())
+            for (i in 0 until codesArr.length()) {
+                val c = codesArr.optString(i, "")
+                if (c.isNotEmpty()) codes.add(c)
+            }
+            if (codes.isEmpty()) return null
+            val start = v.optInt("start", 0)
+            val chg = ArrayList<Pair<Int, Int>>()
+            val chgArr = v.optJSONArray("chg")
+            if (chgArr != null) {
+                for (i in 0 until chgArr.length()) {
+                    val p = chgArr.optJSONArray(i) ?: continue
+                    if (p.length() >= 2) chg.add(p.optInt(0) to p.optInt(1))
+                }
+            }
+            val rev = HashSet<Int>()
+            val revArr = v.optJSONArray("rev")
+            if (revArr != null) {
+                for (i in 0 until revArr.length()) rev.add(revArr.optInt(i))
+            }
+            TrainPair(
+                label = label.ifEmpty { codes.joinToString("/") },
+                codes = codes,
+                start = start,
+                chg = chg,
+                rev = rev
             )
         } catch (_: Exception) {
             null
@@ -264,6 +351,59 @@ class TrainRepository(context: Context) {
             List(a.length()) { a.optString(it, "") }
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    /** Resolve a received train number to its canonical key and display label.
+     *  Pure in-memory lookup so the map can call it from the UI thread. */
+    fun identity(no: String): TrainIdentity {
+        val map = identities ?: return TrainIdentity(no, no)
+        return map[no] ?: TrainIdentity(no, no)
+    }
+
+    private fun loadIdentities() {
+        try {
+            val rdb = db.readableDatabase
+            val real = HashSet<String>()
+            rdb.rawQuery("SELECT no FROM routes", null).use { c ->
+                while (c.moveToNext()) real.add(c.getString(0))
+            }
+            val labels = HashMap<String, String>()
+            rdb.rawQuery("SELECT no, data FROM pairs", null).use { c ->
+                while (c.moveToNext()) {
+                    val no = c.getString(0)
+                    if (no !in real) continue
+                    parsePair(c.getString(1))?.let { labels[no] = it.label }
+                }
+            }
+            val keyOf = HashMap<String, String>(real.size * 2)
+            for (k in real) keyOf[k] = k
+            /* Aliases beat pair codes for non-real numbers (web CODE2KEY). */
+            rdb.rawQuery("SELECT alias, base FROM aliases", null).use { c ->
+                while (c.moveToNext()) {
+                    val a = c.getString(0)
+                    val b = c.getString(1)
+                    if (a.isEmpty() || keyOf[a] != null) continue
+                    if (keyOf[b] != null) keyOf[a] = b
+                }
+            }
+            rdb.rawQuery("SELECT code, base FROM pair_codes", null).use { c ->
+                while (c.moveToNext()) {
+                    val code = c.getString(0)
+                    val base = c.getString(1)
+                    if (code.isEmpty() || keyOf[code] != null) continue
+                    if (keyOf[base] != null) keyOf[code] = base
+                }
+            }
+            val out = HashMap<String, TrainIdentity>(keyOf.size)
+            for ((code, key) in keyOf) {
+                out[code] = TrainIdentity(key, labels[key] ?: key)
+            }
+            identities = out
+            _identityRev.value = _identityRev.value + 1
+        } catch (_: Exception) {
+            identities = emptyMap()
+            _identityRev.value = _identityRev.value + 1
         }
     }
 
@@ -330,6 +470,8 @@ class TrainRepository(context: Context) {
                 dbw.delete("times", null, null)
                 dbw.delete("train_meta", null, null)
                 dbw.delete("aliases", null, null)
+                dbw.delete("pairs", null, null)
+                dbw.delete("pair_codes", null, null)
                 dbw.delete("meta", null, null)
                 val ri = parseRoutes(routesFile, dbw)
                 if (ri.count <= 0 || ri.stationsJson == "[]") {
@@ -364,6 +506,7 @@ class TrainRepository(context: Context) {
             cache.evictAll()
             stations = null
             lines = null
+            loadIdentities()
             _status.value = TrainDataStatus(
                 version = ri.ver.ifEmpty { metaInfo.ver },
                 built = ri.built,
@@ -480,6 +623,12 @@ class TrainRepository(context: Context) {
         val insertAlias = db.compileStatement(
             "INSERT OR REPLACE INTO aliases(alias, base) VALUES(?,?)"
         )
+        val insertPair = db.compileStatement(
+            "INSERT OR REPLACE INTO pairs(no, data) VALUES(?,?)"
+        )
+        val insertPairCode = db.compileStatement(
+            "INSERT OR IGNORE INTO pair_codes(code, base) VALUES(?,?)"
+        )
         val r1 = jsonReader(file)
         r1.use { r ->
             r.beginObject()
@@ -498,6 +647,33 @@ class TrainRepository(context: Context) {
                             insertAlias.bindString(1, alias)
                             insertAlias.bindString(2, base)
                             insertAlias.executeInsert()
+                        }
+                        r.endObject()
+                    }
+                    "pairs" -> {
+                        r.beginObject()
+                        while (r.hasNext()) {
+                            val no = r.nextName()
+                            val pair = readPair(r)
+                            insertPair.clearBindings()
+                            insertPair.bindString(1, no)
+                            insertPair.bindString(2, pair.toString())
+                            insertPair.executeInsert()
+                            val vars = pair.optJSONArray("vars")
+                            if (vars != null) {
+                                for (vi in 0 until vars.length()) {
+                                    val v = vars.optJSONObject(vi) ?: continue
+                                    val codes = v.optJSONArray("codes") ?: continue
+                                    for (ci in 0 until codes.length()) {
+                                        val code = codes.optString(ci, "")
+                                        if (code.isEmpty()) continue
+                                        insertPairCode.clearBindings()
+                                        insertPairCode.bindString(1, code)
+                                        insertPairCode.bindString(2, no)
+                                        insertPairCode.executeInsert()
+                                    }
+                                }
+                            }
                         }
                         r.endObject()
                     }
@@ -553,6 +729,63 @@ class TrainRepository(context: Context) {
         r.beginArray()
         while (r.hasNext()) out.put(r.nextString())
         r.endArray()
+        return out
+    }
+
+    private fun readIntArray(r: JsonReader): JSONArray {
+        val out = JSONArray()
+        r.beginArray()
+        while (r.hasNext()) out.put(r.nextInt())
+        r.endArray()
+        return out
+    }
+
+    private fun readIntPairArray(r: JsonReader): JSONArray {
+        val out = JSONArray()
+        r.beginArray()
+        while (r.hasNext()) {
+            val pair = JSONArray()
+            r.beginArray()
+            while (r.hasNext()) pair.put(r.nextInt())
+            r.endArray()
+            out.put(pair)
+        }
+        r.endArray()
+        return out
+    }
+
+    /** pairs[no] = {label, vars: [{codes, start, chg: [[station, code]], rev}]}. */
+    private fun readPair(r: JsonReader): JSONObject {
+        val out = JSONObject()
+        r.beginObject()
+        while (r.hasNext()) {
+            when (r.nextName()) {
+                "label" -> out.put("label", r.nextString())
+                "vars" -> {
+                    val vars = JSONArray()
+                    r.beginArray()
+                    while (r.hasNext()) {
+                        val v = JSONObject()
+                        r.beginObject()
+                        while (r.hasNext()) {
+                            when (r.nextName()) {
+                                "codes" -> v.put("codes", readStringArray(r))
+                                "start" -> v.put("start", r.nextInt())
+                                "chg" -> v.put("chg", readIntPairArray(r))
+                                "rev" -> v.put("rev", readIntArray(r))
+                                else -> r.skipValue()
+                            }
+                        }
+                        r.endObject()
+                        vars.put(v)
+                    }
+                    r.endArray()
+                    out.put("vars", vars)
+                }
+                else -> r.skipValue()
+            }
+        }
+        r.endObject()
         return out
     }
 
@@ -634,7 +867,7 @@ class TrainRepository(context: Context) {
     }
 
     private class TrainDb(context: Context) :
-        SQLiteOpenHelper(context, "trains.db", null, 2) {
+        SQLiteOpenHelper(context, "trains.db", null, 3) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("CREATE TABLE routes(no TEXT PRIMARY KEY, data TEXT NOT NULL)")
             db.execSQL("CREATE TABLE times(no TEXT PRIMARY KEY, data TEXT NOT NULL)")
@@ -645,6 +878,12 @@ class TrainRepository(context: Context) {
             db.execSQL(
                 "CREATE TABLE aliases(alias TEXT PRIMARY KEY, base TEXT NOT NULL)"
             )
+            db.execSQL(
+                "CREATE TABLE pairs(no TEXT PRIMARY KEY, data TEXT NOT NULL)"
+            )
+            db.execSQL(
+                "CREATE TABLE pair_codes(code TEXT PRIMARY KEY, base TEXT NOT NULL)"
+            )
             db.execSQL("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
         }
 
@@ -652,6 +891,14 @@ class TrainRepository(context: Context) {
             if (oldVersion < 2) {
                 db.execSQL(
                     "CREATE TABLE IF NOT EXISTS aliases(alias TEXT PRIMARY KEY, base TEXT NOT NULL)"
+                )
+            }
+            if (oldVersion < 3) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS pairs(no TEXT PRIMARY KEY, data TEXT NOT NULL)"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS pair_codes(code TEXT PRIMARY KEY, base TEXT NOT NULL)"
                 )
             }
         }
