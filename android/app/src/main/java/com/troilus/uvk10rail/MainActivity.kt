@@ -242,6 +242,9 @@ class MainActivity : ComponentActivity() {
 
     private val linkState = MutableStateFlow<LinkState>(LinkState.Disconnected)
     private val activeTransport = MutableStateFlow<Transport?>(null)
+    /** True while a tool page owns the K-head BLE bridge: the receive loop
+     *  keeps the GATT connection but stops polling until it is cleared. */
+    @Volatile private var bleToolsPaused = false
     /** Kept in a flow so Settings updates after the operator returns from the
      *  system notification page (onResume refreshes it). */
     private val notifyPermission = MutableStateFlow(false)
@@ -355,6 +358,12 @@ class MainActivity : ComponentActivity() {
                     notifyPermission = notifyPerm,
                     radioModel = radioModel,
                     toolDevice = toolDevice.value,
+                    bleManager = ble,
+                    toolBleReady = link is LinkState.Connected &&
+                        link.transport == Transport.BLE &&
+                        ble.dialect == BleManager.Dialect.K1_ADAPTER,
+                    onToolPrepare = ::prepareToolLink,
+                    onToolFinished = ::finishToolLink,
                     checkingUpdate = checking,
                     bleDevices = scannedDevices.toList(),
                     usbDevices = usbDevices.toList(),
@@ -667,6 +676,7 @@ class MainActivity : ComponentActivity() {
         showBleDialog.value = false
         ble.stopScan()
         activeTransport.value = null
+        bleToolsPaused = false
         usb.disconnect()
         val name = try { device.name ?: "蓝牙电台" } catch (_: Exception) { "蓝牙电台" }
         ble.connect(device)
@@ -749,6 +759,12 @@ class MainActivity : ComponentActivity() {
         while (activeTransport.value == Transport.BLE &&
             ble.state.value is BleManager.BleState.Connected
         ) {
+            if (bleToolsPaused) {
+                /* A tool page owns the link; do not write polls or re-handshake. */
+                lastHandshake = System.currentTimeMillis()
+                delay(100)
+                continue
+            }
             val before = ble.lastFrameMs
             val cycleStart = System.currentTimeMillis()
             try { ble.pollRailQuiet() } catch (_: Exception) { }
@@ -805,6 +821,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun disconnectActive() {
+        bleToolsPaused = false
         val transport = activeTransport.value
         activeTransport.value = null
         when (transport) {
@@ -813,6 +830,26 @@ class MainActivity : ComponentActivity() {
             null -> { }
         }
         linkState.value = LinkState.Disconnected
+    }
+
+    /** Tool pages call this before opening their link: a USB receive session is
+     *  disconnected, the K-head BLE bridge only has its poll paused. */
+    private fun prepareToolLink() {
+        if (activeTransport.value == Transport.BLE &&
+            ble.dialect == BleManager.Dialect.K1_ADAPTER
+        ) {
+            bleToolsPaused = true
+        } else {
+            disconnectActive()
+        }
+    }
+
+    /** Tool page left.  [keepLink] is false after BLE bootloader flashing: the
+     *  radio is sitting in its bootloader, so drop the BLE link. */
+    private fun finishToolLink(keepLink: Boolean) {
+        if (!bleToolsPaused) return
+        bleToolsPaused = false
+        if (!keepLink) disconnectActive()
     }
 
     private fun ensureLocation() {
@@ -860,6 +897,10 @@ private fun RailScreen(
     notifyPermission: Boolean,
     radioModel: String,
     toolDevice: UsbDevice?,
+    bleManager: BleManager,
+    toolBleReady: Boolean,
+    onToolPrepare: () -> Unit,
+    onToolFinished: (Boolean) -> Unit,
     checkingUpdate: Boolean,
     bleDevices: List<Pair<String, BluetoothDevice>>,
     usbDevices: List<UsbDevice>,
@@ -1307,21 +1348,27 @@ private fun RailScreen(
                         lookupLineName = name
                     }
                 )
-                "tools" -> FirmwareToolsScreen(
-                    device = toolDevice,
-                    model = radioModel,
-                    onPrepare = { onDisconnect() }
-                )
-                "channels" -> ChannelEditorScreen(
-                    device = toolDevice,
-                    model = radioModel,
-                    onPrepare = { onDisconnect() }
-                )
-                "radioset" -> RadioSettingsScreen(
-                    device = toolDevice,
-                    model = radioModel,
-                    onPrepare = { onDisconnect() }
-                )
+                "tools", "channels", "radioset" -> {
+                    val toolTarget = ToolTarget(
+                        device = toolDevice,
+                        ble = if (toolBleReady) bleManager else null,
+                        blockedReason = if (
+                            linkState is LinkState.Connected &&
+                            linkState.transport == Transport.BLE &&
+                            !toolBleReady
+                        ) {
+                            "K10 Pro 内置蓝牙只能收记录，写操作请用 USB 或 K 头蓝牙适配器"
+                        } else null,
+                        model = radioModel,
+                        onPrepare = onToolPrepare,
+                        onFinished = onToolFinished
+                    )
+                    when (screen) {
+                        "tools" -> FirmwareToolsScreen(toolTarget)
+                        "channels" -> ChannelEditorScreen(toolTarget)
+                        else -> RadioSettingsScreen(toolTarget)
+                    }
+                }
                 "settings" -> SettingsSub(
                     linkState = linkState,
                     radioModel = radioModel,

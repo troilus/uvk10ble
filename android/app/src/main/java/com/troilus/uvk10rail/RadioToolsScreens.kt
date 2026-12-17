@@ -72,6 +72,19 @@ private const val TOOL_BLUE = 0xFF1565C0
 private const val TOOL_BORDER = 0xFFE3EAF3
 private const val TOOL_MUTED = 0xFF546E7A
 
+/** Where a tool page talks to the radio: USB (a remembered device) or the
+ *  live K-head BLE bridge.  [onPrepare] takes the link (USB disconnect or BLE
+ *  receive poll paused); [onFinished] runs when the page leaves the
+ *  composition with `keepLink = false` after BLE bootloader flashing. */
+internal class ToolTarget(
+    val device: UsbDevice?,
+    val ble: BleManager?,
+    val blockedReason: String?,
+    val model: String,
+    val onPrepare: () -> Unit,
+    val onFinished: (Boolean) -> Unit
+)
+
 /* ----------------------------- shared bits ------------------------------ */
 
 private fun readUri(context: Context, uri: Uri): ByteArray? = try {
@@ -171,14 +184,19 @@ private fun ToolStatus(
 /** Connect the tool link, disconnecting the receive session first if needed. */
 private suspend fun openToolLink(
     link: RadioToolLink,
-    device: UsbDevice?,
-    onPrepare: () -> Unit
+    target: ToolTarget
 ): String {
     if (link.isOpen) return link.version
-    if (device == null) {
-        throw IllegalStateException("先在“设置 → 连接”里用 USB 连接一次电台")
+    target.blockedReason?.let { throw IllegalStateException(it) }
+    val bridge = target.ble
+    if (bridge != null) {
+        target.onPrepare()
+        delay(300)
+        return withContext(Dispatchers.IO) { link.connectBle(bridge) }
     }
-    onPrepare()
+    val device = target.device
+        ?: throw IllegalStateException("先在“设置 → 连接”里用 USB 或 K 头蓝牙连接一次电台")
+    target.onPrepare()
     delay(250)
     return withContext(Dispatchers.IO) { link.connect(device) }
 }
@@ -186,11 +204,8 @@ private suspend fun openToolLink(
 /* --------------------------- firmware tools ----------------------------- */
 
 @Composable
-internal fun FirmwareToolsScreen(
-    device: UsbDevice?,
-    model: String,
-    onPrepare: () -> Unit
-) {
+internal fun FirmwareToolsScreen(target: ToolTarget) {
+    val model = target.model
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val link = remember { RadioToolLink(context) }
@@ -199,6 +214,8 @@ internal fun FirmwareToolsScreen(
     var message by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var info by remember { mutableStateOf("") }
+    var bleUsed by remember { mutableStateOf(false) }
+    var keepBle by remember { mutableStateOf(true) }
 
     /* Online lists: only firmware needs the GitHub listing; the fonts and the
      * two tables have fixed names and are downloaded directly. */
@@ -208,7 +225,10 @@ internal fun FirmwareToolsScreen(
     var showAllFirmware by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
-        onDispose { link.close() }
+        onDispose {
+            link.close()
+            if (bleUsed) target.onFinished(keepBle)
+        }
     }
 
     var pendingBytes by remember { mutableStateOf<ByteArray?>(null) }
@@ -248,10 +268,11 @@ internal fun FirmwareToolsScreen(
         scope.launch {
             try {
                 val l: RadioToolLink = if (link.isOpen) link else {
-                    withContext(Dispatchers.IO) { openToolLink(link, device, onPrepare) }
+                    withContext(Dispatchers.IO) { openToolLink(link, target) }
+                    if (link.isBle) bleUsed = true
                     link
                 }
-                info = "已连接：${link.version}（${familyTitle(link.firmwareFamily)}）"
+                info = "已连接：${link.version}（${familyTitle(link.firmwareFamily)}）· ${link.transportLabel}"
                 message = withContext(Dispatchers.IO) { block(l) }
             } catch (e: Exception) {
                 error = e.message ?: "操作失败"
@@ -321,11 +342,16 @@ internal fun FirmwareToolsScreen(
             border = BorderStroke(1.dp, Color(0xFFFFE082))
         ) {
             Text(
-                "测试版：写入前请保持电量、不要拔线；刷机需要关机后按住 PTT 开机进入 bootloader。",
+                "测试版：写入前请保持电量、不要拔线；刷机需要关机后按住 PTT 开机进入 bootloader。" +
+                    "K 头蓝牙适配器也能用，但比 USB 慢（字库约 3–5 分钟），期间请保持 App 在前台。",
                 fontSize = 12.sp,
                 color = Color(0xFF8D6E63),
                 modifier = Modifier.padding(12.dp)
             )
+        }
+        val blocked = target.blockedReason
+        if (blocked != null) {
+            Text(blocked, fontSize = 12.sp, color = Color(0xFFC62828))
         }
         if (info.isNotEmpty()) {
             Text(info, fontSize = 12.sp, color = Color(0xFF2E7D32))
@@ -527,13 +553,15 @@ internal fun FirmwareToolsScreen(
                     message = withContext(Dispatchers.IO) {
                         flashFirmwareInBootloader(
                             context = context,
-                            device = device,
-                            model = model,
+                            target = target,
                             fileBytes = bytes,
-                            onPrepare = onPrepare,
                             onProgress = { progress = it },
                             onMessage = { message = it },
-                            link = link
+                            link = link,
+                            onBleBootloader = {
+                                bleUsed = true
+                                keepBle = false
+                            }
                         )
                     }
                 } catch (e: Exception) {
@@ -684,14 +712,14 @@ private fun crc16x(data: ByteArray): Int {
 
 private suspend fun flashFirmwareInBootloader(
     context: Context,
-    device: UsbDevice?,
-    model: String,
+    tool: ToolTarget,
     fileBytes: ByteArray,
-    onPrepare: () -> Unit,
     onProgress: (Float) -> Unit,
     onMessage: (String) -> Unit,
-    link: RadioToolLink
+    link: RadioToolLink,
+    onBleBootloader: () -> Unit
 ): String {
+    val model = tool.model
     val fw = unpackIfPacked(fileBytes)
     val image = fw?.image ?: fileBytes
     require(image.size >= 0x1000) { "固件文件太小" }
@@ -702,38 +730,71 @@ private suspend fun flashFirmwareInBootloader(
         throw IllegalStateException("V1 固件上限 60 KiB（0xF000）")
     }
 
-    link.close()
-    onPrepare()
-    val manager = context.getSystemService(Context.USB_SERVICE) as UsbManager
-
-    /* The radio reboots into the vendor bootloader: wait for the current
-     * device to disappear, then for the bootloader to enumerate. */
-    onMessage("请关机后按住 PTT 开机，然后重新插上 USB…")
-    val gone = System.currentTimeMillis() + 30_000
-    while (System.currentTimeMillis() < gone) {
-        val still = manager.deviceList.values.any { it.deviceId == device?.deviceId }
-        if (!still) break
-        delay(400)
-    }
-    var boot: UsbDevice? = null
-    val deadline = System.currentTimeMillis() + 90_000
-    while (System.currentTimeMillis() < deadline) {
-        boot = manager.deviceList.values.firstOrNull { d ->
-            manager.hasPermission(d) && (d.vendorId == 0x36B7 ||
-                (d.interfaceCount > 0 &&
-                    d.getInterface(0).interfaceClass == android.hardware.usb.UsbConstants.USB_CLASS_COMM))
+    /* target.ble is non-null only when the live link is the K-head BLE bridge,
+     * so it decides the path even if this is the first action on the page
+     * (no normal-mode handshake happened yet). */
+    val bridge = tool.ble
+    var bootAnnounce: UvVcpProtocol.Frame? = null
+    if (bridge != null) {
+        /* K-head BLE bridge: the adapter keeps its own link across the radio's
+         * reboot, so the bootloader's 0x0518 announcement arrives on the same
+         * GATT notifications.  Not every bootloader drives the K-head UART;
+         * listen first and abort before writing a single page if it stays
+         * silent. */
+        link.close()
+        tool.onPrepare()
+        delay(300)
+        onBleBootloader()
+        onMessage("请关机，按住 PTT 再开机（保持蓝牙适配器连接）…")
+        link.openRawBle(bridge)
+        val until = System.currentTimeMillis() + 60_000
+        while (bootAnnounce == null && System.currentTimeMillis() < until) {
+            bootAnnounce = link.await(0x0518, 1000)
+            if (bootAnnounce == null) {
+                onMessage("等待 bootloader 公告…（关机后按住 PTT 再开机，蓝牙保持连接）")
+            }
         }
-        if (boot != null) break
-        onMessage("等待 bootloader…（按住 PTT 开机后插 USB）")
-        delay(700)
+        if (bootAnnounce == null) {
+            throw IllegalStateException(
+                "蓝牙没有收到 bootloader 公告（0x0518）：这个 bootloader 可能只在 USB 上应答，请改用 USB 刷机"
+            )
+        }
+        onMessage("已收到 bootloader 公告，开始握手…")
+    } else {
+        link.close()
+        tool.onPrepare()
+        val manager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+
+        /* The radio reboots into the vendor bootloader: wait for the current
+         * device to disappear, then for the bootloader to enumerate. */
+        onMessage("请关机后按住 PTT 开机，然后重新插上 USB…")
+        val gone = System.currentTimeMillis() + 30_000
+        while (System.currentTimeMillis() < gone) {
+            val still = manager.deviceList.values.any { it.deviceId == tool.device?.deviceId }
+            if (!still) break
+            delay(400)
+        }
+        var boot: UsbDevice? = null
+        val deadline = System.currentTimeMillis() + 90_000
+        while (System.currentTimeMillis() < deadline) {
+            boot = manager.deviceList.values.firstOrNull { d ->
+                manager.hasPermission(d) && (d.vendorId == 0x36B7 ||
+                    (d.interfaceCount > 0 &&
+                        d.getInterface(0).interfaceClass == android.hardware.usb.UsbConstants.USB_CLASS_COMM))
+            }
+            if (boot != null) break
+            onMessage("等待 bootloader…（按住 PTT 开机后插 USB）")
+            delay(700)
+        }
+        val bootDevice = boot ?: throw IllegalStateException(
+            "没有找到 bootloader：请先关机，按住 PTT 再开机，然后插 USB"
+        )
+        onMessage("已找到 bootloader，开始握手…")
+        link.openRaw(bootDevice)
+        bootAnnounce = link.await(0x0518, 6000)
+            ?: throw IllegalStateException("bootloader 没有发 0x0518，请重试")
     }
-    val target = boot ?: throw IllegalStateException(
-        "没有找到 bootloader：请先关机，按住 PTT 再开机，然后插 USB"
-    )
-    onMessage("已找到 bootloader，开始握手…")
-    link.openRaw(target)
-    val announce = link.await(0x0518, 6000)
-        ?: throw IllegalStateException("bootloader 没有发 0x0518，请重试")
+    val announce = bootAnnounce ?: throw IllegalStateException("bootloader 没有应答")
 
     if (model == "v1") {
         val version = fw?.versionBlock ?: run {
@@ -853,11 +914,8 @@ private fun programLegacy(
 /* ---------------------------- radio settings ---------------------------- */
 
 @Composable
-internal fun RadioSettingsScreen(
-    device: UsbDevice?,
-    model: String,
-    onPrepare: () -> Unit
-) {
+internal fun RadioSettingsScreen(target: ToolTarget) {
+    val model = target.model
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val link = remember { RadioToolLink(context) }
@@ -870,8 +928,14 @@ internal fun RadioSettingsScreen(
     var values by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     var dirty by remember { mutableStateOf<Set<String>>(emptySet()) }
     var editing by remember { mutableStateOf<RsItem?>(null) }
+    var bleUsed by remember { mutableStateOf(false) }
 
-    DisposableEffect(Unit) { onDispose { link.close() } }
+    DisposableEffect(Unit) {
+        onDispose {
+            link.close()
+            if (bleUsed) target.onFinished(true)
+        }
+    }
 
     fun reload(l: RadioToolLink) {
         val edition = if (l.version.uppercase().startsWith("LBJRADIO")) "lbj" else "fusion"
@@ -894,10 +958,11 @@ internal fun RadioSettingsScreen(
         scope.launch {
             try {
                 val l: RadioToolLink = if (link.isOpen) link else {
-                    withContext(Dispatchers.IO) { openToolLink(link, device, onPrepare) }
+                    withContext(Dispatchers.IO) { openToolLink(link, target) }
+                    if (link.isBle) bleUsed = true
                     link
                 }
-                info = "已连接：${link.version}（${familyTitle(link.firmwareFamily)}）"
+                info = "已连接：${link.version}（${familyTitle(link.firmwareFamily)}）· ${link.transportLabel}"
                 withContext(Dispatchers.IO) { block(l) }
             } catch (e: Exception) {
                 error = e.message ?: "操作失败"
@@ -929,6 +994,14 @@ internal fun RadioSettingsScreen(
                 },
                 enabled = !busy && dirty.isNotEmpty()
             ) { Text("写入电台") }
+        }
+        target.blockedReason?.let {
+            Text(
+                it,
+                fontSize = 12.sp,
+                color = Color(0xFFC62828),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+            )
         }
         ToolStatus(busy, null, message, error)
         if (info.isNotEmpty()) {
@@ -1083,11 +1156,8 @@ private fun RsValueDialog(
 /* ---------------------------- channel editor ---------------------------- */
 
 @Composable
-internal fun ChannelEditorScreen(
-    device: UsbDevice?,
-    model: String,
-    onPrepare: () -> Unit
-) {
+internal fun ChannelEditorScreen(target: ToolTarget) {
+    val model = target.model
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val link = remember { RadioToolLink(context) }
@@ -1100,8 +1170,14 @@ internal fun ChannelEditorScreen(
     var filter by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf<RadioChannel?>(null) }
     var loaded by remember { mutableStateOf(false) }
+    var bleUsed by remember { mutableStateOf(false) }
 
-    DisposableEffect(Unit) { onDispose { link.close() } }
+    DisposableEffect(Unit) {
+        onDispose {
+            link.close()
+            if (bleUsed) target.onFinished(true)
+        }
+    }
 
     fun read(l: RadioToolLink) {
         val count = chanModel.count
@@ -1160,10 +1236,11 @@ internal fun ChannelEditorScreen(
         scope.launch {
             try {
                 val l: RadioToolLink = if (link.isOpen) link else {
-                    withContext(Dispatchers.IO) { openToolLink(link, device, onPrepare) }
+                    withContext(Dispatchers.IO) { openToolLink(link, target) }
+                    if (link.isBle) bleUsed = true
                     link
                 }
-                info = "已连接：${link.version}（${familyTitle(link.firmwareFamily)}）"
+                info = "已连接：${link.version}（${familyTitle(link.firmwareFamily)}）· ${link.transportLabel}"
                 withContext(Dispatchers.IO) { block(l) }
             } catch (e: Exception) {
                 error = e.message ?: "操作失败"
@@ -1232,6 +1309,14 @@ internal fun ChannelEditorScreen(
                 },
                 enabled = !busy && channels.any { it.modified }
             ) { Text("写入改动") }
+        }
+        target.blockedReason?.let {
+            Text(
+                it,
+                fontSize = 12.sp,
+                color = Color(0xFFC62828),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+            )
         }
         ToolStatus(busy, null, message, error)
         if (info.isNotEmpty()) {

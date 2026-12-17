@@ -65,6 +65,29 @@ private const val LOOKUP_BLUE = 0xFF1565C0
 private const val LOOKUP_BORDER = 0xFFE3EAF3
 private const val LOOKUP_MUTED = 0xFF546E7A
 
+/** Separators cr accepts between two station names ("成都东 上海" needs none). */
+private val PAIR_SEP = Regex("\\s*(?:到|至|→|->|—|－|~|～|-)\\s*")
+
+/**
+ * Splits "A B" / "A到B" into two candidate station names.  Whitespace wins
+ * so stations whose own name contains 到 / 至 (到保, 东至) are not cut.
+ */
+internal fun splitPairQuery(raw: String): Pair<String, String>? {
+    val s = raw.trim()
+    if (s.isEmpty()) return null
+    val ws = s.split(Regex("[\\s\u3000]+")).filter { it.isNotEmpty() }
+    if (ws.size == 2) return ws[0] to ws[1]
+    val p = s.replace(PAIR_SEP, "|").split('|').filter { it.isNotEmpty() }
+    if (p.size != 2) return null
+    return p[0] to p[1]
+}
+
+private fun durationText(minutes: Int): String {
+    val h = minutes / 60
+    val m = minutes % 60
+    return if (h > 0) "$h 小时 $m 分" else "$m 分"
+}
+
 @Composable
 internal fun TrainLookupScreen(
     trainRepo: TrainRepository,
@@ -115,6 +138,9 @@ private fun TrainLookupSearchPage(
     var trains by remember { mutableStateOf<List<TrainSummary>>(emptyList()) }
     var stations by remember { mutableStateOf<List<StationSummary>>(emptyList()) }
     var lines by remember { mutableStateOf<List<LineSummary>>(emptyList()) }
+    var pairFrom by remember { mutableStateOf<StationSummary?>(null) }
+    var pairTo by remember { mutableStateOf<StationSummary?>(null) }
+    var pairRows by remember { mutableStateOf<List<PairTrain>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     val hasData = status.version.isNotEmpty()
 
@@ -123,11 +149,28 @@ private fun TrainLookupSearchPage(
             trains = emptyList()
             stations = emptyList()
             lines = emptyList()
+            pairFrom = null
+            pairTo = null
+            pairRows = emptyList()
             searching = false
             return@LaunchedEffect
         }
         searching = true
         delay(220)
+        /* Segment query ("成都东 上海"): both halves must be exact station
+         * names.  Same precedence as cr: whitespace first, then separators. */
+        val tokens = splitPairQuery(query)
+        val a: StationSummary? = tokens?.let { trainRepo.stationExact(it.first) }
+        val b: StationSummary? = tokens?.let { trainRepo.stationExact(it.second) }
+        if (a != null && b != null && a.idx != b.idx) {
+            pairFrom = a
+            pairTo = b
+            pairRows = trainRepo.pairTrains(a.idx, b.idx)
+        } else {
+            pairFrom = null
+            pairTo = null
+            pairRows = emptyList()
+        }
         trains = trainRepo.searchTrains(query)
         stations = trainRepo.searchStations(query)
         lines = trainRepo.searchLines(query)
@@ -140,7 +183,7 @@ private fun TrainLookupSearchPage(
                 value = query,
                 onValueChange = onQuery,
                 singleLine = true,
-                placeholder = { Text("车次 / 车站 / 线路，如 V996、北京、京沪", fontSize = 14.sp) },
+                placeholder = { Text("车次 / 车站 / 线路 / 区间，如 V996、北京、成都东 上海", fontSize = 14.sp) },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)
@@ -169,17 +212,18 @@ private fun TrainLookupSearchPage(
 
         if (query.isBlank()) {
             LookupHintCard(
-                title = "查车次／车站／线路",
+                title = "查车次／车站／线路／区间",
                 body = "数据版本 ${status.version}" +
                     (if (status.trainCount > 0) " · ${status.trainCount} 趟车" else "") +
-                    "。输入关键字即可检索，不需要联网。",
+                    "。输入关键字即可检索，不需要联网。也可以查区间，例如：成都东 上海、北京南 上海虹桥。",
                 action = null,
                 onAction = null
             )
             return@Column
         }
 
-        if (trains.isEmpty() && stations.isEmpty() && lines.isEmpty()) {
+        val hasPair = pairFrom != null && pairTo != null
+        if (trains.isEmpty() && stations.isEmpty() && lines.isEmpty() && !hasPair) {
             Box(Modifier.fillMaxWidth().padding(top = 32.dp), Alignment.Center) {
                 Text(
                     "没有找到“$query”",
@@ -191,6 +235,25 @@ private fun TrainLookupSearchPage(
         }
 
         LazyColumn(Modifier.fillMaxSize()) {
+            val pf = pairFrom
+            val pt = pairTo
+            if (pf != null && pt != null) {
+                item { LookupSection("区段 ${pf.name} → ${pt.name}", pairRows.size) }
+                if (pairRows.isEmpty()) {
+                    item {
+                        Text(
+                            "没有车次同时途经 ${pf.name} 和 ${pt.name}（且顺序为先 ${pf.name} 后 ${pt.name}）。",
+                            fontSize = 12.sp,
+                            color = LOOKUP_MUTED,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                        )
+                    }
+                } else {
+                    items(pairRows, key = { "p${it.no}" }) { r ->
+                        LookupPairRow(r) { onOpenTrain(r.no) }
+                    }
+                }
+            }
             if (trains.isNotEmpty()) {
                 item { LookupSection("车次", trains.size) }
                 items(trains, key = { "t${it.no}" }) { t ->
@@ -278,6 +341,56 @@ private fun LookupRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(start = 14.dp, end = 14.dp).padding(bottom = 8.dp)
             )
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Color(LOOKUP_BORDER)))
+    }
+}
+
+@Composable
+private fun LookupPairRow(row: PairTrain, onClick: () -> Unit) {
+    val times = buildString {
+        append("发 ").append(fmtTrainMin(row.dep))
+        append(" → 到 ").append(fmtTrainMin(row.arr))
+        val dep = row.dep
+        val arr = row.arr
+        if (dep != null && arr != null && arr >= dep) {
+            append(" · ").append(durationText(arr - dep))
+        }
+    }
+    Column(Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (row.label.isNotEmpty()) row.label else row.no,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    times,
+                    fontSize = 11.sp,
+                    color = LOOKUP_MUTED,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    "${row.km} km",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.outline
+                )
+                Text(
+                    "${row.stops} 站",
+                    fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.outline
+                )
+            }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Color(LOOKUP_BORDER)))
     }

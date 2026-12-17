@@ -120,6 +120,16 @@ data class LineTrain(
     val toKm: Int
 )
 
+/** A train running from station A to station B (the "A B" segment query). */
+data class PairTrain(
+    val no: String,
+    val label: String,
+    val dep: Int?,
+    val arr: Int?,
+    val km: Int,
+    val stops: Int
+)
+
 data class TrainDataStatus(
     val version: String = "",
     val built: String = "",
@@ -375,6 +385,63 @@ class TrainRepository(context: Context) {
                                 c.getString(5) ?: "",
                                 c.getInt(1),
                                 c.getInt(2)
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) { }
+            out
+        }
+
+    /** Exact station-name lookup, used by the "成都东 上海" segment query. */
+    suspend fun stationExact(name: String): StationSummary? =
+        withContext(Dispatchers.IO) {
+            val n = name.trim()
+            if (n.isEmpty()) return@withContext null
+            ensureIndexes()
+            try {
+                db.readableDatabase.rawQuery(
+                    "SELECT idx, name, trains FROM station_summary WHERE name = ? LIMIT 1",
+                    arrayOf(n)
+                ).use { c ->
+                    if (c.moveToNext()) {
+                        StationSummary(c.getInt(0), c.getString(1) ?: "", c.getInt(2))
+                    } else null
+                }
+            } catch (_: Exception) { null }
+        }
+
+    /**
+     * Trains calling at [aIdx] and later at [bIdx] (cr's pairSearch): per train
+     * the first A, then the first B after it.  km / stops are the segment.
+     */
+    suspend fun pairTrains(aIdx: Int, bIdx: Int): List<PairTrain> =
+        withContext(Dispatchers.IO) {
+            ensureIndexes()
+            val out = ArrayList<PairTrain>()
+            try {
+                db.readableDatabase.rawQuery(
+                    "SELECT a.no, a.stop_idx, a.dep, a.km, b.stop_idx, b.arr, b.km, " +
+                        "IFNULL(ts.label,'') " +
+                        "FROM stop_index a JOIN stop_index b " +
+                        "ON b.no = a.no AND b.stop_idx > a.stop_idx " +
+                        "LEFT JOIN train_summary ts ON ts.no = a.no " +
+                        "WHERE a.station_idx = ? AND b.station_idx = ? " +
+                        "ORDER BY a.no, a.stop_idx, b.stop_idx LIMIT 2000",
+                    arrayOf(aIdx.toString(), bIdx.toString())
+                ).use { c ->
+                    val seen = HashSet<String>()
+                    while (c.moveToNext()) {
+                        val no = c.getString(0)
+                        if (!seen.add(no)) continue
+                        out.add(
+                            PairTrain(
+                                no = no,
+                                label = c.getString(7) ?: "",
+                                dep = if (c.isNull(2)) null else c.getInt(2),
+                                arr = if (c.isNull(5)) null else c.getInt(5),
+                                km = c.getInt(6) - c.getInt(3),
+                                stops = c.getInt(4) - c.getInt(1) + 1
                             )
                         )
                     }

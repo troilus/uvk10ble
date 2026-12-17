@@ -10,7 +10,13 @@ import android.hardware.usb.UsbManager
 import android.util.Log
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -18,14 +24,18 @@ import java.util.concurrent.TimeUnit
 /**
  * Exclusive programming link for the K1 / K5 V3 / K5 V1 tool pages.
  *
- * The receive path ([UsbRailLink]) keeps a 5 Hz 0x0740 poll running for as long
- * as a radio is connected, and the radio answers only one outstanding command.
- * The writing tools therefore take the USB device on their own: the caller
- * disconnects [UsbRailLink] first, this class opens its own pipe, does the
- * 0x0514 handshake once, and from then on only answers request/reply pairs.
+ * Two transports feed the same frame queue and speak the same VCP dialect
+ * (AB CD | len | XOR + CRC16-0x1021 | DC BA) with the 0x0514 timestamp used
+ * as the write authorisation token:
  *
- * Wire format is the same VCP dialect (AB CD | len | XOR + CRC16-0x1021 | DC BA)
- * with the 0x0514 timestamp used as the write authorisation token.
+ *  - USB: the receive path ([UsbRailLink]) keeps a 5 Hz 0x0740 poll running,
+ *    so the writing tools take the USB device on their own.  The caller
+ *    disconnects [UsbRailLink] first, this class opens its own pipe, does the
+ *    0x0514 handshake once, and from then on only answers request/reply pairs.
+ *  - K-head BLE bridge: the caller pauses the receive session's poll but keeps
+ *    the GATT connection; this class writes through [BleManager.writeRaw] and
+ *    collects its decoded frames.  [close] leaves the GATT open so the
+ *    receive session can resume.
  */
 class RadioToolLink(private val context: Context) {
 
@@ -37,6 +47,11 @@ class RadioToolLink(private val context: Context) {
     private var serialPort: UsbSerialPort? = null
     private var endpoints: Endpoints? = null
     private var reader: Thread? = null
+
+    /* BLE transport (non-null while this link owns the bridge). */
+    private var ble: BleManager? = null
+    private var bleJob: Job? = null
+    private val bleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile private var running = false
     private val frames = LinkedBlockingQueue<UvVcpProtocol.Frame>()
@@ -51,9 +66,64 @@ class RadioToolLink(private val context: Context) {
     @Volatile var firmwareFamily: String = "unknown"
         private set
 
-    val isOpen: Boolean get() = conn != null
+    val isOpen: Boolean get() = conn != null || ble != null
+    val isBle: Boolean get() = ble != null
+    val transportLabel: String get() = if (ble != null) "K 头蓝牙 · 38400" else "USB"
+
+    /** BLE round trips are slower than USB; flash commands are much slower. */
+    private val cmdTimeout: Int get() = if (ble != null) 6000 else 3000
+    private val flashTimeout: Int get() = if (ble != null) 15000 else 5000
 
     /* ------------------------------ open -------------------------------- */
+
+    private fun startBleCollector(manager: BleManager) {
+        bleJob = bleScope.launch {
+            manager.frames.collect { f ->
+                frames.offer(UvVcpProtocol.Frame(f.cmd, f.body))
+            }
+        }
+    }
+
+    /**
+     * K-head BLE bridge: 0x0514 / 0x0515 handshake on the UART port.  The
+     * bridge's AE10 baud register was already set by the receive session; the
+     * radio latches this timestamp per port, so writes use it from here on.
+     */
+    suspend fun connectBle(manager: BleManager): String = withContext(Dispatchers.IO) {
+        close()
+        ble = manager
+        frames.clear()
+        startBleCollector(manager)
+
+        val ts = System.currentTimeMillis() / 1000L
+        timestamp = ts
+        val deadline = System.currentTimeMillis() + 8000
+        while (System.currentTimeMillis() < deadline) {
+            frames.clear()
+            write(UvVcpProtocol.makeDevInfo(ts))
+            val waitUntil = System.currentTimeMillis() + 1200
+            while (System.currentTimeMillis() < waitUntil) {
+                val f = frames.poll(50, TimeUnit.MILLISECONDS) ?: continue
+                if (f.cmd == UvVcpProtocol.REP_DEV_INFO) {
+                    version = UvVcpProtocol.versionOf(f.body)
+                    firmwareFamily = detectFamily(version)
+                    return@withContext version
+                }
+            }
+        }
+        close()
+        throw IllegalStateException("电台没有回复 0x0515，请确认蓝牙适配器已连到电台 K 头且电台已开机")
+    }
+
+    /** BLE bootloader: the bridge stays up across the radio's reboot; the
+     *  bootloader spams 0x0518 and needs no handshake. */
+    suspend fun openRawBle(manager: BleManager) = withContext(Dispatchers.IO) {
+        close()
+        ble = manager
+        frames.clear()
+        startBleCollector(manager)
+        timestamp = System.currentTimeMillis() / 1000L
+    }
 
     /** Opens the pipe without the 0x0514 handshake: the bootloader does not
      *  answer it, it only spams 0x0518 until it gets a 0x0530. */
@@ -98,7 +168,11 @@ class RadioToolLink(private val context: Context) {
         throw IllegalStateException("电台没有回复 0x0515，请确认已连接并开机")
     }
 
+    /** Closes the USB pipe or detaches from the BLE bridge (GATT stays up). */
     fun close() {
+        bleJob?.cancel()
+        bleJob = null
+        ble = null
         running = false
         reader?.let {
             try { it.join(300) } catch (_: Exception) { }
@@ -122,7 +196,7 @@ class RadioToolLink(private val context: Context) {
         cmd: Int,
         body: ByteArray,
         expect: Int,
-        timeoutMs: Int = 3000
+        timeoutMs: Int = cmdTimeout
     ): ByteArray? {
         frames.clear()
         write(UvVcpProtocol.pack(cmd, body))
@@ -192,7 +266,7 @@ class RadioToolLink(private val context: Context) {
             UvVcpProtocol.putU32(body, 0, (addr + pos).toLong())
             UvVcpProtocol.putU16(body, 4, n)
             UvVcpProtocol.putU32(body, 6, timestamp)
-            val reply = request(0x0738, body, 0x0739, 5000)
+            val reply = request(0x0738, body, 0x0739, flashTimeout)
                 ?: throw IllegalStateException("读外置 Flash 0x%06X 超时".format(addr + pos))
             if (reply.size < 7) throw IllegalStateException("读外置 Flash 回包过短")
             val status = reply[6].toInt() and 0xFF
@@ -210,7 +284,7 @@ class RadioToolLink(private val context: Context) {
         val body = ByteArray(8)
         UvVcpProtocol.putU32(body, 0, addr.toLong())
         UvVcpProtocol.putU32(body, 4, timestamp)
-        val reply = request(0x073A, body, 0x073B, 5000)
+        val reply = request(0x073A, body, 0x073B, flashTimeout)
             ?: throw IllegalStateException("擦除 0x%06X 超时".format(addr))
         if (reply.size < 5 || (reply[4].toInt() and 0xFF) != 0) {
             throw IllegalStateException("擦除 0x%06X 被拒绝".format(addr))
@@ -227,7 +301,7 @@ class RadioToolLink(private val context: Context) {
             UvVcpProtocol.putU16(body, 4, n)
             UvVcpProtocol.putU32(body, 6, timestamp)
             data.copyInto(body, 10, pos, pos + n)
-            val reply = request(0x073C, body, 0x073D, 5000)
+            val reply = request(0x073C, body, 0x073D, flashTimeout)
                 ?: throw IllegalStateException("写外置 Flash 0x%06X 超时".format(addr + pos))
             if (reply.size < 7 || (reply[6].toInt() and 0xFF) != 0) {
                 throw IllegalStateException("写外置 Flash 0x%06X 失败".format(addr + pos))
@@ -242,7 +316,7 @@ class RadioToolLink(private val context: Context) {
         UvVcpProtocol.putU32(body, 0, addr.toLong())
         UvVcpProtocol.putU32(body, 4, length.toLong())
         UvVcpProtocol.putU32(body, 8, timestamp)
-        val reply = request(0x073E, body, 0x073F, 5000)
+        val reply = request(0x073E, body, 0x073F, flashTimeout)
             ?: throw IllegalStateException("CRC 0x%06X 超时".format(addr))
         if (reply.size < 13 || (reply[12].toInt() and 0xFF) != 0) {
             throw IllegalStateException("CRC 0x%06X 失败".format(addr))
@@ -314,6 +388,15 @@ class RadioToolLink(private val context: Context) {
     }
 
     private fun write(bytes: ByteArray) {
+        val bridge = ble
+        if (bridge != null) {
+            try {
+                runBlocking { bridge.writeRaw(bytes) }
+            } catch (e: Exception) {
+                throw IllegalStateException("蓝牙写入失败：${e.message ?: "适配器已断开"}")
+            }
+            return
+        }
         val p = serialPort
         if (p != null) {
             p.write(bytes, 2000)

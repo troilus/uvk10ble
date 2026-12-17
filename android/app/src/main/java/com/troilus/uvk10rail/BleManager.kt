@@ -413,7 +413,7 @@ class BleManager(private val appContext: Context) {
         }
     }
 
-    private suspend fun writeRaw(bytes: ByteArray) {
+    internal suspend fun writeRaw(bytes: ByteArray) {
         val ch = writeChar ?: throw IllegalStateException("未连接")
         val g = gatt ?: throw IllegalStateException("未连接")
         val chunkSize = (mtu - 3).coerceAtLeast(20)
