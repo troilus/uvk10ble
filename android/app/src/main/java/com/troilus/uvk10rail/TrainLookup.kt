@@ -244,7 +244,7 @@ private fun TrainLookupSearchPage(
                         Text(
                             "没有车次同时途经 ${pf.name} 和 ${pt.name}（且顺序为先 ${pf.name} 后 ${pt.name}）。",
                             fontSize = 12.sp,
-                            color = LOOKUP_MUTED,
+                            color = Color(LOOKUP_MUTED),
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                         )
                     }
@@ -373,7 +373,7 @@ private fun LookupPairRow(row: PairTrain, onClick: () -> Unit) {
                 Text(
                     times,
                     fontSize = 11.sp,
-                    color = LOOKUP_MUTED,
+                    color = Color(LOOKUP_MUTED),
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis

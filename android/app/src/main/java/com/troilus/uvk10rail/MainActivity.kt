@@ -359,8 +359,8 @@ class MainActivity : ComponentActivity() {
                     radioModel = radioModel,
                     toolDevice = toolDevice.value,
                     bleManager = ble,
-                    toolBleReady = link is LinkState.Connected &&
-                        link.transport == Transport.BLE &&
+                    toolBleReady = (link as? LinkState.Connected)
+                        ?.let { it.transport == Transport.BLE } == true &&
                         ble.dialect == BleManager.Dialect.K1_ADAPTER,
                     onToolPrepare = ::prepareToolLink,
                     onToolFinished = ::finishToolLink,

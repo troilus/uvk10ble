@@ -553,7 +553,7 @@ internal fun FirmwareToolsScreen(target: ToolTarget) {
                     message = withContext(Dispatchers.IO) {
                         flashFirmwareInBootloader(
                             context = context,
-                            target = target,
+                            tool = target,
                             fileBytes = bytes,
                             onProgress = { progress = it },
                             onMessage = { message = it },
