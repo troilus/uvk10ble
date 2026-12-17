@@ -948,7 +948,7 @@ private fun RailScreen(
      * Hoisted here (and saveable) so switching tabs or rotating keeps it, but
      * a cold start goes back to "nothing selected".  The saved values are
      * primitives on purpose - a Set is not bundle saveable: bits 0/1 are
-     * 列车预警 / 车次号校核, selTypesRaw is a '\u0000'-joined 车次类别 list. */
+     * 列车接近预警 / 车次号校核, selTypesRaw is a '\u0000'-joined 车次类别 list. */
     var filterOpen by rememberSaveable { mutableStateOf(false) }
     var selKindsRaw by rememberSaveable { mutableIntStateOf(0) }
     var selTypesRaw by rememberSaveable { mutableStateOf("") }
@@ -1600,15 +1600,15 @@ private val RailRecord.filterType: String
     get() = trainType.ifEmpty { RECORD_TYPE_OTHER }
 
 /** 条件1 items.  The index is what gets saved, so keep the order stable. */
-private val RECORD_KIND_LABELS = listOf("列车预警", "车次号校核")
+private val RECORD_KIND_LABELS = listOf("列车接近预警", "车次号校核")
 
-/** 0 = 列车预警 (LBJ), 1 = 车次号校核 (TDCS). */
+/** 0 = 列车接近预警 (LBJ), 1 = 车次号校核 (TDCS). */
 private fun recordKindIndex(r: RailRecord): Int =
     if (r.kind == RailRecord.Kind.LBJ) 0 else 1
 
 /**
  * Bottom sheet behind the 记录 tab's arrow.  条件1 is the record kind
- * (列车预警 / 车次号校核), 条件2 the 车次类别.  Nothing ticked means "no
+ * (列车接近预警 / 车次号校核), 条件2 the 车次类别.  Nothing ticked means "no
  * condition" - the whole list; ticking narrows it, each group is an OR inside
  * itself and the two groups AND.  Chip counts are faceted: one group's numbers
  * follow the draft ticks of the other group, so they always say what that chip
@@ -1871,7 +1871,7 @@ private fun RailListSub(
                             base.isNotEmpty() ->
                                 "没有符合筛选条件的记录\n点“记录”标签的 ▾ 可调整筛选"
                             records.isEmpty() ->
-                                "暂无列车预警/车次号校核记录\n连接蓝牙或 USB 后实时出现"
+                                "暂无列车接近预警/车次号校核记录\n连接蓝牙或 USB 后实时出现"
                             else -> "仅原始码记录已隐藏\n可在设置中打开"
                         },
                         color = MaterialTheme.colorScheme.outline,
@@ -2075,7 +2075,7 @@ private fun RailCard(
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    if (isLbj) "列车预警" else "车次号校核",
+                    if (isLbj) "列车接近预警" else "车次号校核",
                     color = if (isLbj) Color(0xFF1565C0) else Color(0xFF6A1B9A),
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold

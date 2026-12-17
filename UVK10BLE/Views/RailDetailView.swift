@@ -17,7 +17,7 @@ struct RailDetailView: View {
     }()
 
     private var title: String {
-        rec.kind == .lbj ? "列车预警" : "车次号校核"
+        rec.kind == .lbj ? "列车接近预警" : "车次号校核"
     }
 
     private var located: Bool {

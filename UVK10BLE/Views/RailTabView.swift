@@ -236,7 +236,7 @@ struct RailTabView: View {
                     railMap
                 }
             }
-            .navigationTitle("列车预警|车次号校核")
+            .navigationTitle("列车接近预警|车次号校核")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -261,7 +261,7 @@ struct RailTabView: View {
             if store.railRecords.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "train.side.front.car").font(.system(size: 44)).foregroundColor(.secondary)
-                    Text("暂无列车预警/车次号校核记录").foregroundColor(.secondary)
+                    Text("暂无列车接近预警/车次号校核记录").foregroundColor(.secondary)
                     Text("连接蓝牙后，解码的列车信息会实时出现").font(.caption).foregroundColor(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -283,7 +283,7 @@ struct RailTabView: View {
     private func railRow(_ rec: RailRecord) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Label(rec.kind == .lbj ? "列车预警" : "车次号校核",
+                Label(rec.kind == .lbj ? "列车接近预警" : "车次号校核",
                       systemImage: rec.kind == .lbj ? "train.side.front.car" : "waveform.path.ecg")
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(rec.kind == .lbj ? .blue : .purple)
@@ -386,7 +386,7 @@ struct RailTabView: View {
                     onSelect: { selectedTrain = $0 }
                 )
                 if trains.isEmpty {
-                    Text("暂无列车定位（仅列车预警详情含经纬度）")
+                    Text("暂无列车定位（仅列车接近预警详情含经纬度）")
                         .font(.caption).foregroundColor(.secondary)
                         .padding(8).background(.regularMaterial, in: Capsule())
                         .padding(.top, 12)
