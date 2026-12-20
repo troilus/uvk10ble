@@ -88,7 +88,7 @@ class RailNotifier(private val context: Context) {
     /** Any keyword is a case-insensitive substring of its own field. */
     private fun matchesKeyword(rec: RailRecord, keywords: List<NotifyKeyword>): Boolean =
         keywords.any { kw ->
-            val value = when (kw.field) {
+            val value = when (kw.kind) {
                 KeywordField.MODEL ->
                     if (rec.kind == RailRecord.Kind.TDCS) rec.locoType else rec.model
                 KeywordField.TRAIN -> rec.displayTrain

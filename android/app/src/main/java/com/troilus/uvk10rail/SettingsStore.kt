@@ -132,7 +132,7 @@ class SettingsStore(context: Context) {
     }
 
     private fun saveNotifyKeywords(list: List<NotifyKeyword>) {
-        val raw = list.joinToString("\n") { it.field.code + "\t" + it.text }
+        val raw = list.joinToString("\n") { it.kind.code + "\t" + it.text }
         prefs.edit().putString(KEY_NOTIFY_KEYWORDS, raw).apply()
     }
 
@@ -175,6 +175,6 @@ enum class KeywordField(val code: String, val label: String) {
 }
 
 /** One user-added keyword; [key] is the case-insensitive dedupe/remove key. */
-data class NotifyKeyword(val field: KeywordField, val text: String) {
-    val key: String get() = field.code + "\t" + text.uppercase(java.util.Locale.ROOT)
+data class NotifyKeyword(val kind: KeywordField, val text: String) {
+    val key: String get() = kind.code + "\t" + text.uppercase(java.util.Locale.ROOT)
 }

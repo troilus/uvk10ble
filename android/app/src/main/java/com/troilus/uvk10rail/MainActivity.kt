@@ -3187,7 +3187,7 @@ private fun SettingsSub(
                             var fieldMenuOpen by remember { mutableStateOf(false) }
                             val trimmedKeyword = keywordInput.trim()
                             val duplicateKeyword = notifyKeywords.any {
-                                it.field == keywordField &&
+                                it.kind == keywordField &&
                                     it.text.equals(trimmedKeyword, ignoreCase = true)
                             }
                             Row(
@@ -3266,7 +3266,7 @@ private fun SettingsSub(
                                             onClick = { onRemoveNotifyKeyword(kw) },
                                             label = {
                                                 Text(
-                                                    "${kw.field.label} ${kw.text} ×",
+                                                    "${kw.kind.label} ${kw.text} ×",
                                                     fontSize = 12.sp
                                                 )
                                             }
