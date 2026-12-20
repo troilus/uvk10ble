@@ -416,14 +416,17 @@ class AchievementEngine(
             setsAdd("trainModels", tm)
             tally("trainModels", tm, at)
         }
-        /* 时刻表车站与区间线路：TDCS 帧里的车站只是数字代码（没有站名），
-         * 所以车站收集走时刻表：收到某个车次，就算经过它沿途的车站/线路。 */
-        for (s in info.stops) {
-            val st = s.name.trim()
-            if (st.isNotEmpty() && st != "?") {
-                setsAdd("stations", st)
-                tally("stations", st, at)
+        /* 时刻表车站：TDCS 帧里的车站只是数字代码（没有站名），所以车站收集
+         * 走时刻表 + 当前公里标：按线路/公里标定位列车前后各 1 个车站。
+         * 时刻表区间线路仍按整条交路收集。 */
+        val curKm = currentKmOf(rec)
+        if (curKm != null && info.stops.isNotEmpty()) {
+            for (name in adjacentStations(info, rec, curKm)) {
+                setsAdd("stations", name)
+                tally("stations", name, at)
             }
+        }
+        for (s in info.stops) {
             val line = s.line.trim()
             if (line.isNotEmpty()) {
                 for (part in line.split('/')) {
@@ -432,6 +435,54 @@ class AchievementEngine(
                 }
             }
         }
+    }
+
+    /** 卡片当前的公里标读数（km）：LBJ 公里标 / TDCS 公里标（米转千米）。 */
+    private fun currentKmOf(rec: RailRecord): Double? {
+        return when (rec.kind) {
+            RailRecord.Kind.LBJ -> rec.shownKm.trim().toDoubleOrNull()
+            RailRecord.Kind.TDCS -> if (rec.kmValid) rec.kmAbs / 1000.0 else null
+        }
+    }
+
+    /** 按线路 + 公里标找列车前后各 1 站：同线路区间优先，不够 2 站时退回全线。 */
+    private fun adjacentStations(info: TrainInfo, rec: RailRecord, km: Double): List<String> {
+        val all = info.stops
+        if (all.isEmpty()) return emptyList()
+        var stops = all
+        val route = if (rec.kind == RailRecord.Kind.LBJ) rec.routeName else ""
+        if (route.isNotEmpty()) {
+            val r = normLine(route)
+            val onLine = all.filter { s ->
+                s.line.split('/').any { part ->
+                    val pl = normLine(part)
+                    pl.isNotEmpty() && (pl == r || pl.startsWith(r) || r.startsWith(pl))
+                }
+            }
+            if (onLine.size >= 2) stops = onLine
+        }
+        var prev: TrainStop? = null
+        var next: TrainStop? = null
+        for (s in stops) {
+            if (s.km <= km) prev = s
+            else {
+                next = s
+                break
+            }
+        }
+        val out = ArrayList<String>(2)
+        val pn = prev?.name?.trim().orEmpty()
+        if (pn.isNotEmpty() && pn != "?") out.add(pn)
+        val nn = next?.name?.trim().orEmpty()
+        if (nn.isNotEmpty() && nn != "?" && nn != pn) out.add(nn)
+        return out
+    }
+
+    private fun normLine(s: String): String {
+        var t = s.trim().replace(" ", "").replace("　", "")
+        while (t.endsWith("线")) t = t.dropLast(1)
+        t = t.replace("高铁", "高速")
+        return t
     }
 
     /** 局段 → 铁路局集团，如 京局丰段 → 京局、广铁广段 → 广铁、青藏宁段 → 青藏。 */
