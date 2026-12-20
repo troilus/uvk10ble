@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GraphicEq
@@ -228,6 +229,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var repo: RailRepository
     private lateinit var trainRepo: TrainRepository
     private lateinit var settings: SettingsStore
+    private lateinit var achievements: AchievementEngine
     private lateinit var location: LocationTracker
     private lateinit var usbManager: UsbManager
 
@@ -315,6 +317,18 @@ class MainActivity : ComponentActivity() {
         repo = RailRepository(applicationContext)
         trainRepo = TrainRepository(applicationContext)
         settings = SettingsStore(applicationContext)
+        achievements = AchievementEngine(applicationContext)
+        /* Fold the cards already on disk into the achievement stats once,
+         * then keep counting every page the repository parses. */
+        achievements.ensureBackfilled(repo.records.value)
+        lifecycleScope.launch {
+            repo.railEvents.collect { achievements.onEvent(it) }
+        }
+        lifecycleScope.launch {
+            achievements.unlockEvents.collect { def ->
+                toast("🏆 解锁成就：${def.name}")
+            }
+        }
         location = LocationTracker(applicationContext)
         notifyPermission.value = notifyPermissionGranted(this)
         usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
@@ -353,6 +367,7 @@ class MainActivity : ComponentActivity() {
                 RailScreen(
                     repo = repo,
                     trainRepo = trainRepo,
+                    achievements = achievements,
                     linkState = link,
                     showRawOnly = showRawOnly,
                     railOverlay = railOverlay,
@@ -897,6 +912,7 @@ class MainActivity : ComponentActivity() {
 private fun RailScreen(
     repo: RailRepository,
     trainRepo: TrainRepository,
+    achievements: AchievementEngine,
     linkState: LinkState,
     showRawOnly: Boolean,
     railOverlay: Boolean,
@@ -1197,6 +1213,14 @@ private fun RailScreen(
                             scope.launch { drawerState.close() }
                         }
                         DrawerItem(
+                            label = "成就",
+                            icon = Icons.Filled.EmojiEvents,
+                            selected = screen == "achievements"
+                        ) {
+                            screen = "achievements"
+                            scope.launch { drawerState.close() }
+                        }
+                        DrawerItem(
                             label = "设置",
                             icon = Icons.Filled.Settings,
                             selected = screen == "settings"
@@ -1259,6 +1283,7 @@ private fun RailScreen(
                                             screen == "lookup" && lookupLineIdx >= 0 ->
                                                 lookupLineName
                                             screen == "lookup" -> "时刻经由信息"
+                                            screen == "achievements" -> "成就"
                                             screen == "settings" -> "设置"
                                             screen == "tools" -> "固件工具"
                                             screen == "channels" -> "频率编辑器"
@@ -1371,6 +1396,7 @@ private fun RailScreen(
                         lookupLineName = name
                     }
                 )
+                "achievements" -> AchievementScreen(achievements)
                 "tools", "channels", "radioset" -> {
                     val toolTarget = ToolTarget(
                         device = toolDevice,

@@ -21,6 +21,22 @@ import kotlin.math.abs
 private const val MAX_PLAIN_RECORDS = 9999
 
 /**
+ * One parsed page that changed a card, for the achievements engine.  [record]
+ * is the merged card after the upsert, [incoming] is the page that just
+ * arrived (its own fields are partial: LBJ short pages carry no model, detail
+ * pages carry no speed).  [pageAdded] is false when the exact same raw page
+ * was already on the card (a re-delivered poll reply), so repeatable
+ * achievements are not counted twice for one page.
+ */
+data class RailEvent(
+    val record: RailRecord,
+    val incoming: RailRecord,
+    val isNewCard: Boolean,
+    val becameComplete: Boolean,
+    val pageAdded: Boolean
+)
+
+/**
  * Holds the merged per-train page list and persists it to a small JSON file
  * in app storage.  Merge/filter rules mirror the iOS app's RadioStore.swift
  * and the K1 lbj_dual.c history merge.
@@ -51,6 +67,10 @@ class RailRepository(private val context: Context) {
      *  operator wants a system notification for them. */
     private val _completeEvents = MutableSharedFlow<RailRecord>(extraBufferCapacity = 16)
     val completeEvents: SharedFlow<RailRecord> = _completeEvents.asSharedFlow()
+
+    /** Every page that changed a card, for the achievements engine. */
+    private val _railEvents = MutableSharedFlow<RailEvent>(extraBufferCapacity = 64)
+    val railEvents: SharedFlow<RailEvent> = _railEvents.asSharedFlow()
 
     /** Window in which a detail page may borrow a train number for merging. */
     private val MERGE_TRAIN_MS = 10 * 60 * 1000L
@@ -130,6 +150,15 @@ class RailRepository(private val context: Context) {
             if (verdict.isNotEmpty()) {
                 changed = true
                 if (up.record.isFullyDecoded) _completeEvents.tryEmit(up.record)
+                _railEvents.tryEmit(
+                    RailEvent(
+                        record = up.record,
+                        incoming = rec,
+                        isNewCard = up.isNew,
+                        becameComplete = up.record.isFullyDecoded && !up.wasComplete,
+                        pageAdded = up.pageAdded
+                    )
+                )
             }
         }
         if (changed) {
@@ -237,7 +266,13 @@ class RailRepository(private val context: Context) {
     /** Insert or update one train entry.  The verdict is a short note for the
      *  log ("" when nothing changed); the record is the card that was touched,
      *  so the caller can check whether it is now fully decoded. */
-    private data class Upsert(val verdict: String, val record: RailRecord)
+    private data class Upsert(
+        val verdict: String,
+        val record: RailRecord,
+        val isNew: Boolean,
+        val wasComplete: Boolean,
+        val pageAdded: Boolean
+    )
 
     private fun upsert(rec: RailRecord): Upsert {
         val list = _records.value.toMutableList()
@@ -247,8 +282,11 @@ class RailRepository(private val context: Context) {
             list.add(0, rec)
             _records.value = list
             _lastAdded.value = rec.seq
-            return Upsert("新卡 #${rec.seq} ${rec.displayTrain}" +
-                (if (rec.isRawOnly) "（仅原始码）" else ""), rec)
+            return Upsert(
+                "新卡 #${rec.seq} ${rec.displayTrain}" +
+                    (if (rec.isRawOnly) "（仅原始码）" else ""),
+                rec, true, false, true
+            )
         }
 
         /* Merge into a copy, never in place.  A RailRecord is a mutable data
@@ -258,6 +296,12 @@ class RailRepository(private val context: Context) {
          * old value and Compose never sees the detail half arrive.  A copy is
          * a different instance, and strong skipping cannot skip the card. */
         val old = list[idx]
+        val wasComplete = old.isFullyDecoded
+        /* A re-delivered raw page (same page already on the card) must not be
+         * counted again by the achievements engine.  TDCS pages are not kept
+         * in rawPages, so every TDCS frame counts as a fresh page. */
+        val pageAdded = rec.kind == RailRecord.Kind.TDCS ||
+            rec.rawPages.any { p -> old.rawPages.none { it == p } }
         val updated = old.copy(
             rawPages = old.rawPages.toMutableList(),
             rawPageTimes = old.rawPageTimes.toMutableList()
@@ -284,7 +328,7 @@ class RailRepository(private val context: Context) {
             }
         }
         _records.value = list
-        return Upsert("并入 #${merged.seq} ${merged.displayTrain}", merged)
+        return Upsert("并入 #${merged.seq} ${merged.displayTrain}", merged, false, wasComplete, pageAdded)
     }
 
     /** Older builds filed the same train twice: a detail page whose short half
