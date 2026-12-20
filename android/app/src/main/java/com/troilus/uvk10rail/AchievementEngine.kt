@@ -126,6 +126,7 @@ class AchievementEngine(
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var saveJob: Job? = null
+    private val railCatalog = RailLineCatalog.load(context)
 
     private val stateFile get() = File(context.filesDir, STATE_FILE)
     private val tmpFile get() = File(context.filesDir, STATE_FILE + ".tmp")
@@ -359,6 +360,38 @@ class AchievementEngine(
         }
     }
 
+    /** Records one line name (LBJ 线路名 or 时刻表区间线路名) and matches it
+     *  against the OpenRailwayMap line-number catalogue. */
+    private fun addRouteName(route: String, at: Long = currentAt, lbj: Boolean = true) {
+        val name = route.trim()
+        if (name.isEmpty()) return
+        setsAdd("routes", name)
+        tally("routes", name, at)
+        if (lbj) setsAdd("lbjRoutes", name) else {
+            setsAdd("ttLines", name)
+            tally("ttLines", name, at)
+        }
+        for (line in railCatalog.match(name)) {
+            setsAdd("railLines", line.no)
+            tally("railLines", line.no, at)
+            setsAdd("railGroups", line.group)
+            when (line.group) {
+                "trunk" -> {
+                    setsAdd("railTrunk", line.no)
+                    tally("railTrunk", line.no, at)
+                }
+                "hsr" -> {
+                    setsAdd("railHsr", line.no)
+                    tally("railHsr", line.no, at)
+                }
+                else -> {
+                    setsAdd("railLocal", line.no)
+                    tally("railLocal", line.no, at)
+                }
+            }
+        }
+    }
+
     private fun applyTrainInfo(rec: RailRecord, info: TrainInfo) {
         val at = rec.timeMs
         val bureau = info.bureau.trim()
@@ -382,6 +415,22 @@ class AchievementEngine(
         if (tm.isNotEmpty()) {
             setsAdd("trainModels", tm)
             tally("trainModels", tm, at)
+        }
+        /* 时刻表车站与区间线路：TDCS 帧里的车站只是数字代码（没有站名），
+         * 所以车站收集走时刻表：收到某个车次，就算经过它沿途的车站/线路。 */
+        for (s in info.stops) {
+            val st = s.name.trim()
+            if (st.isNotEmpty() && st != "?") {
+                setsAdd("stations", st)
+                tally("stations", st, at)
+            }
+            val line = s.line.trim()
+            if (line.isNotEmpty()) {
+                for (part in line.split('/')) {
+                    val nm = part.trim()
+                    if (nm.isNotEmpty()) addRouteName(nm, at, lbj = false)
+                }
+            }
         }
     }
 
@@ -488,6 +537,8 @@ class AchievementEngine(
         "tdcsCrews" -> RailRecord.crewNames()
         "lbjAddrs" -> listOf("1233999", "1234000", "1234001", "1234002")
         "namedLocos" -> _catalog.value.namedLocos.map { it.key }
+        "railGroups" -> railCatalog.groupIds()
+        "railTrunk" -> railCatalog.trunkNos()
         else -> null
     }
 
@@ -496,6 +547,10 @@ class AchievementEngine(
             val nl = _catalog.value.namedLocos.firstOrNull { it.key == item }
             if (nl != null) return "${nl.name} ${nl.key}"
         }
+        if (key == "railLines" || key == "railTrunk" || key == "railHsr" || key == "railLocal") {
+            return railCatalog.display(item)
+        }
+        if (key == "railGroups") return railCatalog.groupLabel(item)
         return item
     }
 
@@ -979,8 +1034,7 @@ class AchievementEngine(
         }
         if (rec.routeName.isNotEmpty()) {
             setsAdd("lbjRoutes", rec.routeName)
-            setsAdd("routes", rec.routeName)
-            tally("routes", rec.routeName)
+            addRouteName(rec.routeName, currentAt, lbj = true)
         }
         if (rec.trainPrefix.isNotEmpty()) {
             setsAdd("lbjPrefixes", rec.trainPrefix)
