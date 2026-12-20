@@ -832,7 +832,9 @@ class AchievementEngine(
             return true
         }
         if (c.metric.isEmpty()) return true
-        val cur = p.nums[c.metric] ?: 0.0
+        /* A page fact this kind of page does not carry must not match (0
+         * would wrongly satisfy negative targets like RSSI >= -50). */
+        val cur = p.nums[c.metric] ?: return false
         return compare(cur, c.op, c.target)
     }
 
