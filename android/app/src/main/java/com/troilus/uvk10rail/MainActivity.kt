@@ -113,6 +113,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -993,6 +994,11 @@ private fun RailScreen(
     /* Also hoisted: the list must come back to the same scroll position when
      * the user returns from the map/settings tab, not jump to the newest card. */
     val listState = rememberLazyListState()
+    /* Highest card seq already seen at the top of the list.  While the user
+     * reads history, newer cards are counted by the floating "x个新卡片" chip. */
+    var readSeq by remember {
+        mutableIntStateOf(records.maxOfOrNull { it.seq } ?: 0)
+    }
     val trainStatus by trainRepo.status.collectAsState()
     val trainDataVersion = trainStatus.updatedAt
     val identityRev by trainRepo.identityRev.collectAsState()
@@ -1433,6 +1439,8 @@ private fun RailScreen(
                     flashedSeq = flashedSeq,
                     onFlashed = { flashedSeq = it },
                     listState = listState,
+                    readSeq = readSeq,
+                    onMarkRead = { seq -> if (seq > readSeq) readSeq = seq },
                     userFix = userFix,
                     trainRepo = trainRepo,
                     trainDataVersion = trainDataVersion,
@@ -1794,6 +1802,8 @@ private fun RailListSub(
     flashedSeq: Int,
     onFlashed: (Int) -> Unit,
     listState: LazyListState,
+    readSeq: Int,
+    onMarkRead: (Int) -> Unit,
     userFix: LocationTracker.Fix?,
     trainRepo: TrainRepository,
     trainDataVersion: Long,
@@ -1822,6 +1832,19 @@ private fun RailListSub(
                 (selTypes.isEmpty() || r.filterType in selTypes)
         }
     }
+    /* "At top" drives the floating back-to-top chip and clears the unseen-new
+     * counter whenever the user reaches the first card (tap or manual scroll). */
+    val isAtTop by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex == 0 &&
+                listState.firstVisibleItemScrollOffset == 0
+        }
+    }
+    val maxSeq = records.maxOfOrNull { it.seq } ?: 0
+    LaunchedEffect(isAtTop, maxSeq) {
+        if (isAtTop) onMarkRead(maxSeq)
+    }
+    val scope = rememberCoroutineScope()
     /* Two flashes on the card that just appeared.  A page that merges into an
      * existing card does not change lastAdded, so the list stays put.  The
      * effect keys on lastAdded only: keying it on `records` too would cancel
@@ -1841,7 +1864,18 @@ private fun RailListSub(
         }
         if (idx < 0) return@LaunchedEffect
         onFlashed(lastAdded)
-        listState.animateScrollToItem(idx)
+        /* Reading history: never yank the list back to the newest card.  Only
+         * keep the new card in view when the user was already at the top; a
+         * keyed LazyColumn anchors the old first card, leaving index 1/offset 0
+         * after an insert at the head. */
+        val atTopNow = listState.firstVisibleItemIndex == 0 &&
+            listState.firstVisibleItemScrollOffset == 0
+        val wasAtTop = listState.firstVisibleItemIndex == 1 &&
+            listState.firstVisibleItemScrollOffset == 0 &&
+            latestVisible.value.firstOrNull()?.seq == lastAdded
+        if (atTopNow || wasAtTop) {
+            listState.scrollToItem(0)
+        }
         flashing = lastAdded
         repeat(2) {
             flashOn = true
@@ -1920,6 +1954,31 @@ private fun RailListSub(
                             onToggleExpand = {
                                 expandedCards[r.id] = !(expandedCards[r.id] ?: false)
                             }
+                        )
+                    }
+                }
+                if (!isAtTop) {
+                    val newCount = visible.count { it.seq > readSeq }
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 10.dp)
+                            .clickable {
+                                scope.launch { listState.animateScrollToItem(0) }
+                            },
+                        shape = RoundedCornerShape(50),
+                        color = Color.White,
+                        shadowElevation = 4.dp,
+                        border = BorderStroke(1.dp, Color(0xFFD6E2F0))
+                    ) {
+                        Text(
+                            if (newCount > 0) "${newCount}个新卡片" else "回到顶部",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(
+                                horizontal = 14.dp, vertical = 6.dp
+                            )
                         )
                     }
                 }
