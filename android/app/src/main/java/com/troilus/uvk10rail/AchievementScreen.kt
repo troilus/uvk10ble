@@ -297,7 +297,7 @@ fun AchievementScreen(engine: AchievementEngine) {
                     def = def,
                     unlockedAt = unlockedAt,
                     hits = engine.hitCount(def.id),
-                    progress = engine.progress(def),
+                    progress = engine.progress(def).toFloat(),
                     progressText = engine.progressText(def),
                     onClick = { selectedId = def.id }
                 )
@@ -313,7 +313,7 @@ fun AchievementScreen(engine: AchievementEngine) {
             categoryName = catalog.categoryName(selected.category),
             unlockedAt = unlockedAt,
             hits = engine.hitCount(selected.id),
-            progress = engine.progress(selected),
+            progress = engine.progress(selected).toFloat(),
             progressText = engine.progressText(selected),
             onShare = {
                 AchievementShare.shareAchievement(
