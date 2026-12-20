@@ -317,7 +317,7 @@ class MainActivity : ComponentActivity() {
         repo = RailRepository(applicationContext)
         trainRepo = TrainRepository(applicationContext)
         settings = SettingsStore(applicationContext)
-        achievements = AchievementEngine(applicationContext)
+        achievements = AchievementEngine(applicationContext, trainRepo)
         /* Fold the cards already on disk into the achievement stats once,
          * then keep counting every page the repository parses. */
         achievements.ensureBackfilled(repo.records.value)
@@ -327,6 +327,13 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             achievements.unlockEvents.collect { def ->
                 toast("🏆 解锁成就：${def.name}")
+            }
+        }
+        /* Timetable (bureau / running time / total km) is folded in once per
+         * downloaded data version, including after a data update. */
+        lifecycleScope.launch {
+            trainRepo.status.collect {
+                achievements.ensureTimetableBackfill(repo.records.value)
             }
         }
         location = LocationTracker(applicationContext)
@@ -361,6 +368,7 @@ class MainActivity : ComponentActivity() {
                 val notifyKeywords by settings.notifyKeywords.collectAsState()
                 val notifyPerm by notifyPermission.collectAsState()
                 val radioModel by settings.radioModel.collectAsState()
+                val achvProfile by achievements.profile.collectAsState()
                 val fix by location.fix.collectAsState()
                 val checking by checkingUpdate
 
@@ -368,6 +376,10 @@ class MainActivity : ComponentActivity() {
                     repo = repo,
                     trainRepo = trainRepo,
                     achievements = achievements,
+                    userName = achvProfile.name,
+                    userId = achvProfile.owner,
+                    onSaveUserName = { achievements.setUserName(it) },
+                    onRegenerateId = { achievements.regenerateOwner() },
                     linkState = link,
                     showRawOnly = showRawOnly,
                     railOverlay = railOverlay,
@@ -913,6 +925,10 @@ private fun RailScreen(
     repo: RailRepository,
     trainRepo: TrainRepository,
     achievements: AchievementEngine,
+    userName: String,
+    userId: String,
+    onSaveUserName: (String) -> Unit,
+    onRegenerateId: () -> Unit,
     linkState: LinkState,
     showRawOnly: Boolean,
     railOverlay: Boolean,
@@ -1451,7 +1467,11 @@ private fun RailScreen(
                     onTextScale = onTextScale,
                     onCheckUpdate = onCheckUpdate,
                     onFeedback = onFeedback,
-                    onClear = onClear
+                    onClear = onClear,
+                    userName = userName,
+                    userId = userId,
+                    onSaveUserName = onSaveUserName,
+                    onRegenerateId = onRegenerateId
                 )
                 else -> when (tab) {
                 0 -> RailListSub(
@@ -2872,15 +2892,21 @@ private fun SettingsSub(
     onTextScale: (Float) -> Unit,
     onCheckUpdate: () -> Unit,
     onFeedback: () -> Unit,
-    onClear: () -> Unit
+    onClear: () -> Unit,
+    userName: String,
+    userId: String,
+    onSaveUserName: (String) -> Unit,
+    onRegenerateId: () -> Unit
 ) {
     var confirmClear by remember { mutableStateOf(false) }
+    var confirmRegen by remember { mutableStateOf(false) }
+    var nameDraft by remember(userName) { mutableStateOf(userName) }
     val ctx = LocalContext.current
     if (confirmClear) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("清空记录") },
-            text = { Text("确定清空全部记录？收藏的卡片会保留。") },
+            text = { Text("确定清空全部记录？收藏的卡片会保留；成就进度与统计不受影响。") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmClear = false
@@ -2889,6 +2915,24 @@ private fun SettingsSub(
             },
             dismissButton = {
                 TextButton(onClick = { confirmClear = false }) { Text("取消") }
+            }
+        )
+    }
+    if (confirmRegen) {
+        AlertDialog(
+            onDismissRequest = { confirmRegen = false },
+            title = { Text("生成新用户 ID") },
+            text = {
+                Text("将生成一个新的用户 ID（UUID）。本机成就进度、达成次数都会保留，只更换对外展示和导出使用的 ID。")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRegen = false
+                    onRegenerateId()
+                }) { Text("生成") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRegen = false }) { Text("取消") }
             }
         )
     }
@@ -3413,6 +3457,70 @@ private fun SettingsSub(
                 }
             }
         }
+        item { SectionTitle("成就与用户") }
+        item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text("用户名", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "显示在成就页、分享卡片和导出的成就数据里（最多 20 字）",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = nameDraft,
+                            onValueChange = { if (it.length <= 20) nameDraft = it },
+                            singleLine = true,
+                            placeholder = { Text("例如：守听者", fontSize = 13.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                onSaveUserName(nameDraft)
+                                Toast.makeText(ctx, "用户名已保存", Toast.LENGTH_SHORT).show()
+                            },
+                            enabled = nameDraft.trim() != userName
+                        ) { Text("保存") }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text("用户 ID（UUID）", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        userId.ifEmpty { "生成中…" },
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFF1565C0),
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(onClick = {
+                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("userId", userId))
+                            Toast.makeText(ctx, "用户 ID 已复制", Toast.LENGTH_SHORT).show()
+                        }) { Text("复制 ID") }
+                        OutlinedButton(onClick = { confirmRegen = true }) { Text("生成新 ID") }
+                    }
+                    Text(
+                        "成就进度、统计与达成次数只保存在本机（achievements_state.json），" +
+                            "清空记录不会清除成就；导出/导入和网页展示使用这里的用户名与用户 ID。",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
+                }
+            }
+        }
         item { SectionTitle("显示") }
         item {
             Card(
@@ -3465,7 +3573,7 @@ private fun SettingsSub(
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("清空全部记录") }
                 Text(
-                    "收藏的卡片不会被清空",
+                    "收藏的卡片不会被清空；成就进度与统计不受影响",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.outline,
                     modifier = Modifier.padding(start = 4.dp)

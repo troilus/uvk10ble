@@ -352,6 +352,11 @@ data class RailRecord(
         private val SIG_NAMES = listOf("始发车", "编组站", "出站", "进站", "通过", "预告", "容许")
         private val CREW_NAMES = listOf("本务 货", "本务 客", "补机 货", "补机 客")
 
+        /** 车型全表（收集子进度的「未收集」列表）。 */
+        fun modelNames(): List<String> = MODELS.values.distinct()
+        fun sigNames(): List<String> = SIG_NAMES
+        fun crewNames(): List<String> = CREW_NAMES
+
         private fun isLbj(a: UInt) = (a - 1233999u) <= 3u
         private fun direction(f: Int) = if (f == 3) "上行" else if (f == 1) "下行" else "--"
 

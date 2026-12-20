@@ -104,12 +104,19 @@ private fun rarityBg(rarity: String): Color = when (rarity) {
 private fun fmtTime(ms: Long): String =
     SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
 
+private fun fmtDay(ms: Long): String =
+    SimpleDateFormat("MM-dd", Locale.getDefault()).format(Date(ms))
+
+private fun fmtTimeShort(ms: Long): String =
+    SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
+
 @OptIn(ExperimentalLayoutApi::class, androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun AchievementScreen(engine: AchievementEngine) {
     val state by engine.state.collectAsState()
     val catalog by engine.catalog.collectAsState()
     val source by engine.catalogSource.collectAsState()
+    val profile by engine.profile.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -180,6 +187,8 @@ fun AchievementScreen(engine: AchievementEngine) {
                     source = source,
                     revision = catalog.revision,
                     updated = catalog.updated,
+                    userName = profile.name,
+                    owner = profile.owner,
                     refreshing = refreshing,
                     message = message,
                     onRefresh = {
@@ -206,7 +215,8 @@ fun AchievementScreen(engine: AchievementEngine) {
                     OutlinedButton(
                         onClick = {
                             AchievementShare.shareSummary(
-                                context, catalog, state, unlockedCount, totalPoints
+                                context, catalog, state, unlockedCount, totalPoints,
+                                profile.name, profile.owner
                             )
                         },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -293,12 +303,14 @@ fun AchievementScreen(engine: AchievementEngine) {
             }
             items(defs, key = { it.id }) { def ->
                 val unlockedAt = state.unlocks[def.id]
+                val pct = engine.collectionPercent(def)
                 AchievementCard(
                     def = def,
                     unlockedAt = unlockedAt,
                     hits = engine.hitCount(def.id),
                     progress = engine.progress(def).toFloat(),
-                    progressText = engine.progressText(def),
+                    progressText = engine.progressText(def) +
+                        (if (pct != null && unlockedAt == null) " · $pct%" else ""),
                     onClick = { selectedId = def.id }
                 )
             }
@@ -315,10 +327,12 @@ fun AchievementScreen(engine: AchievementEngine) {
             hits = engine.hitCount(selected.id),
             progress = engine.progress(selected).toFloat(),
             progressText = engine.progressText(selected),
+            witnesses = engine.witnessesOf(selected.id),
+            collection = engine.collectionInfo(selected),
             onShare = {
                 AchievementShare.shareAchievement(
                     context, selected, unlockedAt, engine.hitCount(selected.id),
-                    unlockedCount, catalog.achievements.size
+                    unlockedCount, catalog.achievements.size, profile.name, profile.owner
                 )
             },
             onDismiss = { selectedId = "" }
@@ -372,6 +386,8 @@ private fun SummaryCard(
     source: String,
     revision: Int,
     updated: String,
+    userName: String,
+    owner: String,
     refreshing: Boolean,
     message: String,
     onRefresh: () -> Unit
@@ -382,6 +398,13 @@ private fun SummaryCard(
         border = BorderStroke(1.dp, Color(0xFFE3EAF3))
     ) {
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            Text(
+                "用户：${userName.ifEmpty { "未设置用户名" }} · ID ${owner.take(8).ifEmpty { "—" }}",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFF1565C0)
+            )
+            Spacer(Modifier.height(6.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("🏆", fontSize = 34.sp)
                 Spacer(Modifier.width(10.dp))
@@ -517,6 +540,7 @@ private fun AchievementCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AchievementDetailDialog(
     def: AchievementDef,
@@ -525,6 +549,8 @@ private fun AchievementDetailDialog(
     hits: Int,
     progress: Float,
     progressText: String,
+    witnesses: List<Witness>,
+    collection: CollectionInfo?,
     onShare: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -587,6 +613,94 @@ private fun AchievementDetailDialog(
                         modifier = Modifier.padding(top = 6.dp)
                     )
                 }
+                if (collection != null) {
+                    Spacer(Modifier.height(14.dp))
+                    val pct = (collection.percent * 100).toInt()
+                    val got = collection.collected.size
+                    val all = got + collection.missing.size
+                    Text(
+                        "子进度：已收集 $got" + (if (all > 0) " / $all" else "") + "（$pct%）",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF1565C0)
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { collection.percent.toFloat().coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(6.dp),
+                        color = Color(0xFF1565C0),
+                        trackColor = Color(0xFFE3EAF3)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    if (collection.collected.isEmpty() && collection.missing.isEmpty()) {
+                        Text(
+                            "还没有收集到",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                    } else {
+                        FlowRow(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            for (it in collection.collected) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = Color(0xFFE8F5E9),
+                                    border = BorderStroke(1.dp, Color(0xFFC8E6C9))
+                                ) {
+                                    Text(
+                                        it.name + (if (it.count > 1) " ×${it.count}" else "") +
+                                            (if (it.firstAt > 0) " · ${fmtDay(it.firstAt)}" else ""),
+                                        fontSize = 11.sp,
+                                        color = Color(0xFF1B5E20),
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            for (m in collection.missing) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = Color(0xFFF5F7FA),
+                                    border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+                                ) {
+                                    Text(
+                                        m,
+                                        fontSize = 11.sp,
+                                        color = Color(0xFF90A4AE),
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (witnesses.isNotEmpty()) {
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        "相关卡片（${witnesses.size}）",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF1565C0)
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    for (w in witnesses.asReversed()) {
+                        Row(Modifier.padding(vertical = 2.dp)) {
+                            Text(
+                                fmtTimeShort(w.at) + "  ",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                            Text(
+                                w.text,
+                                fontSize = 11.sp,
+                                color = Color(0xFF33475B),
+                                lineHeight = 15.sp
+                            )
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
@@ -620,6 +734,8 @@ private fun CollectionDialog(engine: AchievementEngine, onDismiss: () -> Unit) {
                 CollectionSection(engine, "线路", "routes", "🗺️", state)
                 Spacer(Modifier.height(12.dp))
                 CollectionSection(engine, "车次类型", "trainTypes", "🔤", state)
+                Spacer(Modifier.height(12.dp))
+                CollectionSection(engine, "担当局段", "bureaus", "🚩", state)
             }
         },
         confirmButton = {
@@ -769,7 +885,9 @@ object AchievementShare {
         unlockedAt: Long?,
         hits: Int,
         unlocked: Int,
-        total: Int
+        total: Int,
+        userName: String,
+        owner: String
     ) {
         val w = 1080
         val h = 1440
@@ -824,10 +942,13 @@ object AchievementShare {
             w / 2f, panelTop + 198f,
             textPaint(30f, color = 0xCCFFFFFF.toInt())
         )
+        val who = (if (userName.isNotEmpty()) userName else "未设置用户名") +
+            " · ID " + (if (owner.length >= 8) owner.take(8) else owner.ifEmpty { "—" })
+        c.drawText(who, w / 2f, 1384f, textPaint(30f, color = 0xD9FFFFFF.toInt()))
         c.drawText(
             "lbj.xanyi.eu.org/achievements",
-            w / 2f, 1402f,
-            textPaint(28f, color = 0xB3FFFFFF.toInt())
+            w / 2f, 1418f,
+            textPaint(26f, color = 0xB3FFFFFF.toInt())
         )
 
         val text = if (unlocked) {
@@ -843,7 +964,9 @@ object AchievementShare {
         catalog: AchievementCatalog,
         state: AchievementState,
         unlocked: Int,
-        points: Int
+        points: Int,
+        userName: String,
+        owner: String
     ) {
         val w = 1080
         val h = 1440
@@ -858,20 +981,23 @@ object AchievementShare {
         c.drawText("🏆", w / 2f, 360f, textPaint(170f))
         c.drawText("$unlocked / ${catalog.achievements.size}", w / 2f, 520f, textPaint(110f, bold = true))
         c.drawText("已解锁成就 · $points 点", w / 2f, 590f, textPaint(40f, color = 0xE6FFFFFF.toInt()))
+        val who = (if (userName.isNotEmpty()) userName else "未设置用户名") +
+            " · ID " + (if (owner.length >= 8) owner.take(8) else owner.ifEmpty { "—" })
+        c.drawText(who, w / 2f, 640f, textPaint(32f, color = 0xD9FFFFFF.toInt()))
 
         val p = if (catalog.achievements.isEmpty()) 0f
         else unlocked.toFloat() / catalog.achievements.size
         val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x33FFFFFF }
         val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = GColor.WHITE }
-        c.drawRoundRect(RectF(140f, 650f, w - 140f, 682f), 16f, 16f, track)
-        c.drawRoundRect(RectF(140f, 650f, 140f + (w - 280f) * p, 682f), 16f, 16f, fill)
+        c.drawRoundRect(RectF(140f, 690f, w - 140f, 722f), 16f, 16f, track)
+        c.drawRoundRect(RectF(140f, 690f, 140f + (w - 280f) * p, 722f), 16f, 16f, fill)
 
         /* latest unlocked achievements */
         val recent = catalog.achievements
             .filter { state.unlocks.containsKey(it.id) }
             .sortedByDescending { state.unlocks[it.id] ?: 0L }
             .take(6)
-        var y = 790f
+        var y = 810f
         if (recent.isEmpty()) {
             c.drawText("还没有解锁成就，快去守听吧！", w / 2f, y, textPaint(40f, color = 0xE6FFFFFF.toInt()))
         } else {

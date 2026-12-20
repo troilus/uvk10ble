@@ -26,9 +26,26 @@ import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.floor
 
+/** One card that contributed to an achievement (shown in its detail view). */
+data class Witness(val at: Long, val text: String)
+
+/** Profile shown in Settings and on share cards. */
+data class AchievementProfile(val owner: String = "", val name: String = "")
+
+/** One collected item of a collection achievement (sub-progress view). */
+data class CollectionItem(val name: String, val count: Int, val firstAt: Long)
+
+/** Sub-progress of a collection achievement: collected + missing + percent. */
+data class CollectionInfo(
+    val percent: Double,
+    val collected: List<CollectionItem>,
+    val missing: List<String>
+)
+
 /** Immutable snapshot of the persisted achievement progress, for the UI. */
 data class AchievementState(
     val owner: String = "",
+    val name: String = "",
     val updatedAt: Long = 0L,
     val backfilled: Boolean = false,
     val counters: Map<String, Double> = emptyMap(),
@@ -38,8 +55,12 @@ data class AchievementState(
     val unlocks: Map<String, Long> = emptyMap(),
     /** Per-item hit counts for the collection detail (models / routes). */
     val tallies: Map<String, Map<String, Int>> = emptyMap(),
+    /** First time each collected item was heard (same keys as tallies). */
+    val tallyFirst: Map<String, Map<String, Long>> = emptyMap(),
     /** How many times each repeatable achievement has been achieved. */
-    val hits: Map<String, Int> = emptyMap()
+    val hits: Map<String, Int> = emptyMap(),
+    /** Cards that triggered each achievement (newest last, capped). */
+    val witnesses: Map<String, List<Witness>> = emptyMap()
 )
 
 /**
@@ -52,10 +73,18 @@ data class AchievementState(
  * heard, without replaying the record list.  Records are never required to
  * keep the progress - deleting cards or clearing records does not lose it.
  */
-class AchievementEngine(private val context: Context) {
+class AchievementEngine(
+    private val context: Context,
+    private val trainRepo: TrainRepository? = null
+) {
 
     private val _state = MutableStateFlow(AchievementState())
     val state: StateFlow<AchievementState> = _state
+
+    /** Owner UUID + user name; only changes on rename / new ID, so the whole
+     *  screen does not recompose on every received page. */
+    private val _profile = MutableStateFlow(AchievementProfile())
+    val profile: StateFlow<AchievementProfile> = _profile
 
     private val _catalog = MutableStateFlow(AchievementCatalog.EMPTY)
     val catalog: StateFlow<AchievementCatalog> = _catalog
@@ -75,13 +104,26 @@ class AchievementEngine(private val context: Context) {
     private val unlocks = LinkedHashMap<String, Long>()
     /** kind -> (item -> times heard); used by the 图鉴明细 sheet. */
     private val tallies = HashMap<String, HashMap<String, Int>>()
+    /** kind -> (item -> first time heard). */
+    private val tallyFirst = HashMap<String, HashMap<String, Long>>()
     /** achievement id -> 达成次数 (only repeatable achievements get > 1). */
     private val hits = HashMap<String, Int>()
+    /** achievement id -> cards that triggered it (oldest first, capped). */
+    private val witnesses = HashMap<String, ArrayList<Witness>>()
     private var owner = ""
+    private var userName = ""
     private var backfilled = false
     private var updatedAt = 0L
     private var namedDirty = true
+    /** Timetable data version whose bureau/duration stats were backfilled. */
+    private var timetableVersion = ""
+    private var timetableBackfilling = false
+    /** Card ids already resolved against the timetable (one lookup per card). */
+    private val trainResolved = HashSet<String>()
+    /** Event time for tally first-seen stamps. */
+    private var currentAt = 0L
 
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var saveJob: Job? = null
 
@@ -220,28 +262,303 @@ class AchievementEngine(private val context: Context) {
 
     /** Feed one freshly ingested page (new card or merge into an existing one). */
     fun onEvent(ev: RailEvent) {
+        val summary = summaryOf(ev.record)
         /* 达成次数 is counted per newly arrived page (re-delivered pages are
          * flagged pageAdded = false by the repository). */
-        if (ev.pageAdded) countHits(buildPageFacts(ev.incoming))
+        if (ev.pageAdded) countHits(buildPageFacts(ev.incoming), ev.record.timeMs, summary)
         applyEvent(ev.record, ev.incoming, ev.isNewCard, ev.becameComplete)
         updatedAt = System.currentTimeMillis()
-        evaluate(notify = true)
+        evaluate(notify = true, at = ev.record.timeMs, summary = summary)
         publish()
         scheduleSave()
+        resolveTrainInfo(ev.record)
     }
 
     /** First run after upgrading: fold the records already on disk into stats. */
     fun ensureBackfilled(records: List<RailRecord>) {
         if (backfilled) return
         for (r in records.sortedBy { it.timeMs }) {
-            countHits(buildPageFacts(r))
+            val summary = summaryOf(r)
+            countHits(buildPageFacts(r), r.timeMs, summary)
             applyEvent(r, null, isNew = true, becameComplete = r.isFullyDecoded)
+            evaluate(notify = false, at = r.timeMs, summary = summary)
         }
         backfilled = true
         updatedAt = System.currentTimeMillis()
-        evaluate(notify = false)
         publish()
         scheduleSave()
+        ensureTimetableBackfill(records)
+    }
+
+    /* ------------------------- timetable enrichment ------------------------ */
+
+    /** Resolves 局段 / 运行时长 / 全程里程 for one card in the background. */
+    private fun resolveTrainInfo(rec: RailRecord) {
+        val repo = trainRepo ?: return
+        if (rec.trainNumber <= 0) return
+        if (repo.status.value.trainCount <= 0) return
+        if (!trainResolved.add(rec.id)) return
+        val snapshot = rec.copy(
+            rawPages = rec.rawPages.toMutableList(),
+            rawPageTimes = rec.rawPageTimes.toMutableList()
+        )
+        mainScope.launch {
+            val info = withContext(Dispatchers.IO) {
+                try {
+                    repo.lookup(snapshot)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (info != null) {
+                applyTrainInfo(snapshot, info)
+                evaluate(notify = true, at = snapshot.timeMs, summary = summaryOf(snapshot))
+                publish()
+                scheduleSave()
+            }
+        }
+    }
+
+    /**
+     * Folds the timetable data (bureau, running time, total km, stops) into
+     * the stats for existing cards once per timetable data version.  Runs on
+     * IO; results are applied on the main thread.
+     */
+    fun ensureTimetableBackfill(records: List<RailRecord>) {
+        val repo = trainRepo ?: return
+        val st = repo.status.value
+        if (st.trainCount <= 0 || st.version.isEmpty() || st.updating) return
+        if (timetableVersion == st.version || timetableBackfilling) return
+        val pending = records.filter { it.trainNumber > 0 && !trainResolved.contains(it.id) }
+        if (pending.isEmpty()) {
+            timetableVersion = st.version
+            scheduleSave()
+            return
+        }
+        timetableBackfilling = true
+        mainScope.launch {
+            val results = withContext(Dispatchers.IO) {
+                val out = ArrayList<Pair<RailRecord, TrainInfo>>()
+                for (r in pending) {
+                    val info = try {
+                        repo.lookup(r)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (info != null) out.add(r to info)
+                }
+                out
+            }
+            for (r in pending) trainResolved.add(r.id)
+            for ((r, info) in results) applyTrainInfo(r, info)
+            timetableVersion = st.version
+            timetableBackfilling = false
+            evaluate(notify = false)
+            publish()
+            scheduleSave()
+        }
+    }
+
+    private fun applyTrainInfo(rec: RailRecord, info: TrainInfo) {
+        val at = rec.timeMs
+        val bureau = info.bureau.trim()
+        if (bureau.isNotEmpty()) {
+            setsAdd("bureaus", bureau)
+            tally("bureaus", bureau, at)
+            val group = bureauGroup(bureau)
+            if (group.isNotEmpty()) {
+                setsAdd("bureauGroups", group)
+                tally("bureauGroups", group, at)
+            }
+        }
+        val run = runningMinutes(info)
+        if (run != null && run > 0) {
+            maxCounter("time.runMax", run.toDouble())
+            minCounter("time.runMin", run.toDouble())
+        }
+        if (info.totalKm > 0) maxCounter("time.totalKmMax", info.totalKm.toDouble())
+        if (info.stops.isNotEmpty()) maxCounter("time.stopsMax", info.stops.size.toDouble())
+        val tm = info.model.trim()
+        if (tm.isNotEmpty()) {
+            setsAdd("trainModels", tm)
+            tally("trainModels", tm, at)
+        }
+    }
+
+    /** 局段 → 铁路局集团，如 京局丰段 → 京局、广铁广段 → 广铁、青藏宁段 → 青藏。 */
+    private fun bureauGroup(bureau: String): String {
+        if (bureau.startsWith("广铁")) return "广铁"
+        if (bureau.startsWith("青藏")) return "青藏"
+        val i = bureau.indexOf('局')
+        if (i in 0..3) return bureau.substring(0, i + 1)
+        return if (bureau.length >= 2) bureau.substring(0, 2) else bureau
+    }
+
+    /** 全程运行时长（分钟）：始发站发车 → 终到站到达，跨日已含在分钟数里。 */
+    private fun runningMinutes(info: TrainInfo): Int? {
+        val stops = info.stops
+        if (stops.size < 2) return null
+        val first = stops.first()
+        val last = stops.last()
+        val dep = first.dep ?: first.arr ?: return null
+        val arr = last.arr ?: last.dep ?: return null
+        val mins = arr - dep
+        return if (mins > 0) mins else null
+    }
+
+    /* ------------------------------ witnesses ------------------------------ */
+
+    /** Short card description stored with each achievement witness. */
+    private fun summaryOf(rec: RailRecord): String {
+        val sb = StringBuilder()
+        val train = rec.displayTrain
+        if (train.isNotEmpty() && train != "--") sb.append(train)
+        val tt = rec.trainType
+        if (tt.isNotEmpty()) {
+            if (sb.isNotEmpty()) sb.append(' ')
+            sb.append(tt)
+        }
+        if (rec.kind == RailRecord.Kind.LBJ) {
+            val model = if (rec.model.isNotEmpty() && rec.model != "--") rec.model else ""
+            val loco = regLocoNo(rec)
+            val mv = (model + " " + (if (loco > 0) loco.toString() else "")).trim()
+            if (mv.isNotEmpty()) {
+                if (sb.isNotEmpty()) sb.append(" · ")
+                sb.append(mv)
+            }
+            if (rec.routeName.isNotEmpty()) sb.append(" · ").append(rec.routeName)
+            val sp = rec.shownSpeed
+            if (sp.isNotEmpty() && sp != "-") sb.append(" · ").append(sp).append("km/h")
+            val km = rec.shownKm
+            if (km.isNotEmpty() && km != "-") sb.append(" · K").append(km)
+        } else {
+            val base = if (rec.locoType.isNotEmpty() && rec.locoType != "--") {
+                rec.locoType.substringBefore(" (").trim()
+            } else ""
+            val mv = (base + " " + (if (rec.locoNo > 0) rec.locoNo.toString() else "")).trim()
+            if (mv.isNotEmpty()) {
+                if (sb.isNotEmpty()) sb.append(" · ")
+                sb.append(mv)
+            }
+            if (rec.kmValid) sb.append(" · ").append(rec.kmPost)
+            if (rec.weight > 0) sb.append(" · ").append(rec.weight).append("t")
+            if (rec.cars > 0) sb.append(" · ").append(rec.cars).append("辆")
+            if (rec.sig != "--" && rec.sig != "未知") sb.append(" · ").append(rec.sig)
+        }
+        if (sb.isEmpty()) sb.append(if (rec.kind == RailRecord.Kind.LBJ) "接近预警" else "车次校核")
+        return if (sb.length > 84) sb.substring(0, 84) else sb.toString()
+    }
+
+    private fun addWitness(id: String, at: Long, text: String) {
+        if (text.isEmpty()) return
+        val list = witnesses.getOrPut(id) { ArrayList() }
+        list.add(Witness(at, text))
+        while (list.size > MAX_WITNESSES) list.removeAt(0)
+    }
+
+    /** Cards that triggered an achievement (oldest first, at most 12). */
+    fun witnessesOf(id: String): List<Witness> = witnesses[id]?.toList() ?: emptyList()
+
+    /* ----------------------------- user profile ---------------------------- */
+
+    fun setUserName(raw: String) {
+        val name = raw.replace('\n', ' ').replace('\r', ' ').trim().take(20)
+        if (name == userName) return
+        userName = name
+        updatedAt = System.currentTimeMillis()
+        publish()
+        scheduleSave()
+    }
+
+    /** Issues a fresh owner UUID; local progress is kept. */
+    fun regenerateOwner(): String {
+        owner = UUID.randomUUID().toString()
+        updatedAt = System.currentTimeMillis()
+        publish()
+        scheduleSave()
+        return owner
+    }
+
+    /* --------------------------- collection view --------------------------- */
+
+    private fun collectionFull(key: String): List<String>? = when (key) {
+        "models" -> RailRecord.modelNames()
+        "trainTypes" -> RailTrainType.ALL_TYPES
+        "tdcsSigs", "tdcsSigTypes" -> RailRecord.sigNames()
+        "tdcsCrews" -> RailRecord.crewNames()
+        "lbjAddrs" -> listOf("1233999", "1234000", "1234001", "1234002")
+        "namedLocos" -> _catalog.value.namedLocos.map { it.key }
+        else -> null
+    }
+
+    private fun displayItem(key: String, item: String): String {
+        if (key == "namedLocos") {
+            val nl = _catalog.value.namedLocos.firstOrNull { it.key == item }
+            if (nl != null) return "${nl.name} ${nl.key}"
+        }
+        return item
+    }
+
+    /** Percentage 0..100 for collection achievements, null for the others. */
+    fun collectionPercent(def: AchievementDef): Int? {
+        val r = def.rule
+        if (r.metric.startsWith("distinct.")) {
+            if (r.target <= 0) return null
+            return (metric(r.metric) / r.target).coerceIn(0.0, 1.0).times(100).toInt()
+        }
+        val c = r.conds.firstOrNull { it.set.isNotEmpty() && it.all.isNotEmpty() } ?: return null
+        val s = sets[c.set] ?: emptySet()
+        return s.count { c.all.contains(it) } * 100 / c.all.size
+    }
+
+    /**
+     * Sub-progress of a collection achievement: collected items (with hit
+     * counts and first-seen times) plus the still-missing items of known full
+     * lists (models / train types / named locos / signals / crews / addrs).
+     */
+    fun collectionInfo(def: AchievementDef): CollectionInfo? {
+        val r = def.rule
+        val key: String
+        var full: List<String>? = null
+        if (r.metric.startsWith("distinct.")) {
+            key = r.metric.removePrefix("distinct.")
+            full = collectionFull(key)
+        } else {
+            val c = r.conds.firstOrNull { it.set.isNotEmpty() && it.all.isNotEmpty() } ?: return null
+            key = c.set
+            full = c.all
+        }
+        val collected = ArrayList<CollectionItem>()
+        val seen = HashSet<String>()
+        val counts = tallies[key]
+        val firsts = tallyFirst[key]
+        if (counts != null) {
+            for ((item, n) in counts) {
+                if (!seen.add(item)) continue
+                collected.add(CollectionItem(displayItem(key, item), n, firsts?.get(item) ?: 0L))
+            }
+        }
+        val set = sets[key]
+        if (set != null) {
+            for (item in set) {
+                if (!seen.add(item)) continue
+                collected.add(CollectionItem(displayItem(key, item), 1, firsts?.get(item) ?: 0L))
+            }
+        }
+        collected.sortWith(compareByDescending<CollectionItem> { it.count }.thenBy { it.name })
+        val missing = ArrayList<String>()
+        if (full != null) {
+            for (item in full) {
+                if (!seen.contains(item)) missing.add(displayItem(key, item))
+            }
+        }
+        val percent: Double = when {
+            full != null && full.isNotEmpty() ->
+                seen.count { full.contains(it) }.toDouble() / full.size
+            r.metric.isNotEmpty() && r.target > 0 -> metric(r.metric) / r.target
+            else -> 0.0
+        }
+        return CollectionInfo(percent.coerceIn(0.0, 1.0), collected, missing)
     }
 
     /* ---------------------------- page facts ------------------------------- */
@@ -389,12 +706,15 @@ class AchievementEngine(private val context: Context) {
         return p
     }
 
-    private fun countHits(p: PageFacts) {
+    private fun countHits(p: PageFacts, at: Long, summary: String) {
         val cat = _catalog.value
         if (cat.achievements.isEmpty()) return
         for (def in cat.achievements) {
             val rep = def.rule.repeat ?: continue
-            if (repeatSatisfied(rep, p)) hits[def.id] = (hits[def.id] ?: 0) + 1
+            if (repeatSatisfied(rep, p)) {
+                hits[def.id] = (hits[def.id] ?: 0) + 1
+                addWitness(def.id, at, summary)
+            }
         }
     }
 
@@ -420,6 +740,7 @@ class AchievementEngine(private val context: Context) {
         becameComplete: Boolean
     ) {
         val t = inc?.timeMs ?: rec.timeMs
+        currentAt = t
         val cal = Calendar.getInstance().apply { timeInMillis = t }
         val hour = cal.get(Calendar.HOUR_OF_DAY)
         val dow = cal.get(Calendar.DAY_OF_WEEK)
@@ -450,7 +771,7 @@ class AchievementEngine(private val context: Context) {
             val tt = rec.trainType
             if (tt.isNotEmpty()) {
                 setsAdd("trainTypes", tt)
-                tally("trainTypes", tt)
+                tally("trainTypes", tt, t)
                 when {
                     tt.contains("班列") -> {
                         setsAdd("trainTypesB", tt)
@@ -630,7 +951,10 @@ class AchievementEngine(private val context: Context) {
         rec.km.trim().toDoubleOrNull()?.let { maxCounter("lbj.maxKm", it) }
         maxCounter("lbj.maxHits", rec.hits.toDouble())
         maxCounter("lbj.maxPages", rec.rawPages.size.toDouble())
-        if (rec.registration.isNotEmpty()) setsAdd("lbjRegs", rec.registration)
+        if (rec.registration.isNotEmpty()) {
+            setsAdd("lbjRegs", rec.registration)
+            tally("lbjRegs", rec.registration)
+        }
         if (rec.model.isNotEmpty() && rec.model != "--") {
             setsAdd("lbjModels", rec.model)
             addModel(rec.model)
@@ -643,14 +967,13 @@ class AchievementEngine(private val context: Context) {
                     setsAdd("lbjSeriesFX", rec.model)
             }
             /* Registration = 3-digit model code + 5-digit loco number. */
-            val reg = rec.registration
-            if (reg.length == 8 && reg.all { it.isDigit() }) {
-                val locoNo = reg.substring(3).toIntOrNull()
-                if (locoNo != null && locoNo > 0) {
-                    setsAdd("lbjLocoNos", locoNo.toString())
-                    if (setsAdd("locoKeys", rec.model.uppercase(Locale.ROOT) + "-" + locoNo)) {
-                        namedDirty = true
-                    }
+            val locoNo = regLocoNo(rec)
+            if (locoNo > 0) {
+                setsAdd("lbjLocoNos", locoNo.toString())
+                if (setsAdd("locoKeys", rec.model.uppercase(Locale.ROOT) + "-" + locoNo)) {
+                    namedDirty = true
+                    val hit = _catalog.value.namedLocos.firstOrNull { it.matches(rec.model, locoNo) }
+                    if (hit != null) tally("namedLocos", hit.key)
                 }
             }
         }
@@ -659,13 +982,22 @@ class AchievementEngine(private val context: Context) {
             setsAdd("routes", rec.routeName)
             tally("routes", rec.routeName)
         }
-        if (rec.trainPrefix.isNotEmpty()) setsAdd("lbjPrefixes", rec.trainPrefix)
-        if (rec.trainKey.isNotEmpty()) setsAdd("lbjTrains", rec.trainKey)
+        if (rec.trainPrefix.isNotEmpty()) {
+            setsAdd("lbjPrefixes", rec.trainPrefix)
+            tally("lbjPrefixes", rec.trainPrefix)
+        }
+        if (rec.trainKey.isNotEmpty()) {
+            setsAdd("lbjTrains", rec.trainKey)
+            tally("lbjTrains", rec.trainKey)
+        }
         if (rec.trainNumber > 0) {
             setsAdd("lbjTrainNums", rec.trainNumber.toString())
             setsAdd("allTrains", rec.displayTrain.removeSuffix("*"))
         }
-        if (rec.address != 0u) setsAdd("lbjAddrs", rec.address.toString())
+        if (rec.address != 0u) {
+            setsAdd("lbjAddrs", rec.address.toString())
+            tally("lbjAddrs", rec.address.toString())
+        }
         val lat = rec.latitude
         val lon = rec.longitude
         if (lat != null && lon != null) {
@@ -673,7 +1005,9 @@ class AchievementEngine(private val context: Context) {
             minCounter("geo.latMin", lat)
             maxCounter("geo.lonMax", lon)
             minCounter("geo.lonMin", lon)
-            setsAdd("lbjCells", "${floor(lat).toInt()}_${floor(lon).toInt()}")
+            val cell = "${floor(lat).toInt()}_${floor(lon).toInt()}"
+            setsAdd("lbjCells", cell)
+            tally("lbjCells", cell)
         }
     }
 
@@ -718,9 +1052,13 @@ class AchievementEngine(private val context: Context) {
         maxCounter("tdcs.maxLength", rec.length10 / 10.0)
         if (rec.kmValid) maxCounter("tdcs.maxKm", rec.kmAbs / 1000.0)
         maxCounter("tdcs.maxHits", rec.hits.toDouble())
-        if (rec.trainClass.isNotEmpty()) setsAdd("tdcsClasses", rec.trainClass)
+        if (rec.trainClass.isNotEmpty()) {
+            setsAdd("tdcsClasses", rec.trainClass)
+            tally("tdcsClasses", rec.trainClass)
+        }
         if (rec.locoType.isNotEmpty() && rec.locoType != "--") {
             setsAdd("tdcsLocoTypes", rec.locoType)
+            tally("tdcsLocoTypes", rec.locoType)
             val model = rec.locoType.substringBefore(" (").trim()
             /* Unknown codes come through as a 2-char hex fallback ("8A (138)"):
              * keep them out of the unified model collection. */
@@ -730,19 +1068,43 @@ class AchievementEngine(private val context: Context) {
             if (model.isNotEmpty() && model != "--" && rec.locoNo > 0) {
                 if (setsAdd("locoKeys", model.uppercase(Locale.ROOT) + "-" + rec.locoNo)) {
                     namedDirty = true
+                    val hit = _catalog.value.namedLocos.firstOrNull { it.matches(model, rec.locoNo) }
+                    if (hit != null) tally("namedLocos", hit.key)
                 }
             }
         }
-        if (rec.locoNo > 0) setsAdd("tdcsLocoNos", rec.locoNo.toString())
-        if (rec.station > 0) setsAdd("tdcsStations", rec.station.toString())
-        if (rec.section > 0) setsAdd("tdcsSections", rec.section.toString())
-        if (rec.routeCode > 0) setsAdd("tdcsRoutes", rec.routeCode.toString())
+        if (rec.locoNo > 0) {
+            setsAdd("tdcsLocoNos", rec.locoNo.toString())
+            tally("tdcsLocoNos", rec.locoNo.toString())
+        }
+        if (rec.station > 0) {
+            setsAdd("tdcsStations", rec.station.toString())
+            tally("tdcsStations", rec.station.toString())
+        }
+        if (rec.section > 0) {
+            setsAdd("tdcsSections", rec.section.toString())
+            tally("tdcsSections", rec.section.toString())
+        }
+        if (rec.routeCode > 0) {
+            setsAdd("tdcsRoutes", rec.routeCode.toString())
+            tally("tdcsRoutes", rec.routeCode.toString())
+        }
         if (rec.driver.isNotEmpty() && rec.driver != "0" && rec.driver != "--") {
             setsAdd("tdcsDrivers", rec.driver)
+            tally("tdcsDrivers", rec.driver)
         }
-        if (rec.sig != "--" && rec.sig != "未知") setsAdd("tdcsSigs", rec.sig)
-        if (rec.sigType != "--" && rec.sigType != "未知") setsAdd("tdcsSigTypes", rec.sigType)
-        if (rec.crew != "--") setsAdd("tdcsCrews", rec.crew)
+        if (rec.sig != "--" && rec.sig != "未知") {
+            setsAdd("tdcsSigs", rec.sig)
+            tally("tdcsSigs", rec.sig)
+        }
+        if (rec.sigType != "--" && rec.sigType != "未知") {
+            setsAdd("tdcsSigTypes", rec.sigType)
+            tally("tdcsSigTypes", rec.sigType)
+        }
+        if (rec.crew != "--") {
+            setsAdd("tdcsCrews", rec.crew)
+            tally("tdcsCrews", rec.crew)
+        }
         if (rec.trainNumber > 0) {
             setsAdd("tdcsTrainNums", rec.trainNumber.toString())
             setsAdd("allTrains", rec.displayTrain)
@@ -777,9 +1139,20 @@ class AchievementEngine(private val context: Context) {
         tally("models", m)
     }
 
-    private fun tally(kind: String, item: String) {
+    private fun tally(kind: String, item: String, at: Long = currentAt) {
         val map = tallies.getOrPut(kind) { HashMap() }
         map[item] = (map[item] ?: 0) + 1
+        val first = tallyFirst.getOrPut(kind) { HashMap() }
+        if (!first.containsKey(item)) {
+            first[item] = if (at > 0) at else System.currentTimeMillis()
+        }
+    }
+
+    /** LBJ 8 位车号的后 5 位机车号（registration = 3 位车型码 + 5 位车号）。 */
+    private fun regLocoNo(rec: RailRecord): Int {
+        val reg = rec.registration
+        if (reg.length != 8 || !reg.all { it.isDigit() }) return 0
+        return reg.substring(3).toIntOrNull() ?: 0
     }
 
     /** Sorted collection detail: most heard first, then name. */
@@ -839,6 +1212,8 @@ class AchievementEngine(private val context: Context) {
             "tdcs.maxRssi" -> counters["tdcs.maxRssi"] ?: -200.0
             "lbj.minRssi" -> counters["lbj.minRssi"] ?: 0.0
             "tdcs.minRssi" -> counters["tdcs.minRssi"] ?: 0.0
+            /* No timetable duration seen yet: a huge value so <= targets fail. */
+            "time.runMin" -> counters["time.runMin"] ?: 1e9
             else -> counters[name] ?: 0.0
         }
     }
@@ -944,8 +1319,10 @@ class AchievementEngine(private val context: Context) {
         return if (compare(cur, r.op, r.target)) "已达成" else "未达成"
     }
 
-    /** Evaluates every rule; returns how many achievements unlocked just now. */
-    fun evaluate(notify: Boolean = true): Int {
+    /** Evaluates every rule; returns how many achievements unlocked just now.
+     *  [at]/[summary] describe the card being processed so the unlock can be
+     *  stored as a witness (which card unlocked it). */
+    fun evaluate(notify: Boolean = true, at: Long = 0L, summary: String = ""): Int {
         if (namedDirty) refreshNamedLocos()
         val cat = _catalog.value
         if (cat.achievements.isEmpty()) return 0
@@ -956,6 +1333,9 @@ class AchievementEngine(private val context: Context) {
             if (isSatisfied(def.rule)) {
                 unlocks[def.id] = now
                 count++
+                if (def.rule.repeat == null && summary.isNotEmpty()) {
+                    addWitness(def.id, if (at > 0) at else now, summary)
+                }
                 if (notify) _unlockEvents.tryEmit(def)
             }
         }
@@ -968,6 +1348,7 @@ class AchievementEngine(private val context: Context) {
     private fun publish() {
         _state.value = AchievementState(
             owner = owner,
+            name = userName,
             updatedAt = updatedAt,
             backfilled = backfilled,
             counters = HashMap(counters),
@@ -976,8 +1357,11 @@ class AchievementEngine(private val context: Context) {
             days = HashMap(days),
             unlocks = LinkedHashMap(unlocks),
             tallies = tallies.mapValues { HashMap(it.value) },
-            hits = HashMap(hits)
+            tallyFirst = tallyFirst.mapValues { HashMap(it.value) },
+            hits = HashMap(hits),
+            witnesses = witnesses.mapValues { it.value.toList() }
         )
+        _profile.value = AchievementProfile(owner, userName)
     }
 
     private fun buildJson(indent: Int = 0): String {
@@ -985,8 +1369,10 @@ class AchievementEngine(private val context: Context) {
         root.put("kind", "lbj-achievements")
         root.put("schema", 1)
         root.put("owner", owner)
+        root.put("name", userName)
         root.put("updatedAt", updatedAt)
         root.put("backfilled", backfilled)
+        root.put("timetableVersion", timetableVersion)
         val c = JSONObject()
         for ((k, v) in counters) c.put(k, v)
         root.put("counters", c)
@@ -1014,6 +1400,22 @@ class AchievementEngine(private val context: Context) {
             tl.put(kind, m)
         }
         root.put("tallies", tl)
+        val tf = JSONObject()
+        for ((kind, map) in tallyFirst) {
+            val m = JSONObject()
+            for ((k, v) in map) m.put(k, v)
+            tf.put(kind, m)
+        }
+        root.put("tallyFirst", tf)
+        val wt = JSONObject()
+        for ((id, list) in witnesses) {
+            val arr = JSONArray()
+            for (w in list) {
+                arr.put(JSONObject().put("t", w.at).put("s", w.text))
+            }
+            wt.put(id, arr)
+        }
+        root.put("witnesses", wt)
         return if (indent > 0) root.toString(indent) else root.toString()
     }
 
@@ -1049,8 +1451,10 @@ class AchievementEngine(private val context: Context) {
         try {
             val o = JSONObject(stateFile.readText())
             owner = o.optString("owner", "").ifEmpty { UUID.randomUUID().toString() }
+            userName = o.optString("name", "")
             backfilled = o.optBoolean("backfilled", false)
             updatedAt = o.optLong("updatedAt", 0L)
+            timetableVersion = o.optString("timetableVersion", "")
             o.optJSONObject("counters")?.let { c ->
                 for (k in c.keys()) counters[k] = c.optDouble(k, 0.0)
             }
@@ -1078,6 +1482,26 @@ class AchievementEngine(private val context: Context) {
                     val map = HashMap<String, Int>()
                     for (k in m.keys()) map[k] = m.optInt(k, 0)
                     tallies[kind] = map
+                }
+            }
+            o.optJSONObject("tallyFirst")?.let { t ->
+                for (kind in t.keys()) {
+                    val m = t.optJSONObject(kind) ?: continue
+                    val map = HashMap<String, Long>()
+                    for (k in m.keys()) map[k] = m.optLong(k, 0L)
+                    tallyFirst[kind] = map
+                }
+            }
+            o.optJSONObject("witnesses")?.let { w ->
+                for (id in w.keys()) {
+                    val arr = w.optJSONArray(id) ?: continue
+                    val list = ArrayList<Witness>()
+                    for (i in 0 until arr.length()) {
+                        val e = arr.optJSONObject(i) ?: continue
+                        val s = e.optString("s", "")
+                        if (s.isNotEmpty()) list.add(Witness(e.optLong("t", 0L), s))
+                    }
+                    if (list.isNotEmpty()) witnesses[id] = list
                 }
             }
             namedDirty = true
@@ -1136,9 +1560,13 @@ class AchievementEngine(private val context: Context) {
             unlocks.clear()
             hits.clear()
             tallies.clear()
+            tallyFirst.clear()
+            witnesses.clear()
             hours = 0
         }
+        val impName = o.optString("name", "").trim()
         if (impOwner.isNotEmpty() && (owner.isEmpty() || !merge)) owner = impOwner
+        if (impName.isNotEmpty() && (userName.isEmpty() || !merge)) userName = impName.take(20)
         o.optJSONObject("counters")?.let { c ->
             for (k in c.keys()) {
                 val v = c.optDouble(k, 0.0)
@@ -1183,6 +1611,33 @@ class AchievementEngine(private val context: Context) {
                     val v = m.optInt(k, 0)
                     target[k] = maxOf(target[k] ?: 0, v)
                 }
+            }
+        }
+        o.optJSONObject("tallyFirst")?.let { t ->
+            for (kind in t.keys()) {
+                val m = t.optJSONObject(kind) ?: continue
+                val target = tallyFirst.getOrPut(kind) { HashMap() }
+                for (k in m.keys()) {
+                    val v = m.optLong(k, 0L)
+                    if (v <= 0L) continue
+                    val cur = target[k]
+                    target[k] = if (cur == null || cur <= 0L) v else minOf(cur, v)
+                }
+            }
+        }
+        o.optJSONObject("witnesses")?.let { w ->
+            for (id in w.keys()) {
+                val arr = w.optJSONArray(id) ?: continue
+                val list = witnesses.getOrPut(id) { ArrayList() }
+                val known = list.map { it.at to it.text }.toHashSet()
+                for (i in 0 until arr.length()) {
+                    val e = arr.optJSONObject(i) ?: continue
+                    val s = e.optString("s", "")
+                    val at = e.optLong("t", 0L)
+                    if (s.isNotEmpty() && known.add(at to s)) list.add(Witness(at, s))
+                }
+                list.sortBy { it.at }
+                while (list.size > MAX_WITNESSES) list.removeAt(0)
             }
         }
         backfilled = true
@@ -1230,6 +1685,7 @@ class AchievementEngine(private val context: Context) {
         private const val KEY_DEF_FETCH_AT = "achv_def_fetch_at"
         private const val DEF_REFRESH_MS = 6 * 60 * 60 * 1000L
         const val SHARE_PREFIX = "LBJK-AC-1:"
+        private const val MAX_WITNESSES = 12
         private val MIN_COUNTERS = setOf("geo.latMin", "geo.lonMin", "lbj.minRssi", "tdcs.minRssi")
         /** Unknown TDCS model codes fall back to two hex digits, e.g. "8A (138)". */
         private val HEX_FALLBACK = Regex("^[0-9A-F]{2}$")
