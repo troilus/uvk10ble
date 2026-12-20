@@ -77,6 +77,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
@@ -89,6 +91,7 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -339,6 +342,8 @@ class MainActivity : ComponentActivity() {
                 val mapTextScale by settings.mapTextScale.collectAsState()
                 val notifyEnabled by settings.notifyEnabled.collectAsState()
                 val notifyNewOnly by settings.notifyNewOnly.collectAsState()
+                val notifyKeywordOnly by settings.notifyKeywordOnly.collectAsState()
+                val notifyKeywords by settings.notifyKeywords.collectAsState()
                 val notifyPerm by notifyPermission.collectAsState()
                 val radioModel by settings.radioModel.collectAsState()
                 val fix by location.fix.collectAsState()
@@ -355,6 +360,8 @@ class MainActivity : ComponentActivity() {
                     mapTextScale = mapTextScale,
                     notifyEnabled = notifyEnabled,
                     notifyNewOnly = notifyNewOnly,
+                    notifyKeywordOnly = notifyKeywordOnly,
+                    notifyKeywords = notifyKeywords,
                     notifyPermission = notifyPerm,
                     radioModel = radioModel,
                     toolDevice = toolDevice.value,
@@ -390,6 +397,9 @@ class MainActivity : ComponentActivity() {
                     onToggleDebug = { settings.setShowDebug(it) },
                     onToggleNotify = ::requestNotify,
                     onToggleNotifyNewOnly = { settings.setNotifyNewOnly(it) },
+                    onToggleNotifyKeywordOnly = { settings.setNotifyKeywordOnly(it) },
+                    onAddNotifyKeyword = { field, text -> settings.addNotifyKeyword(field, text) },
+                    onRemoveNotifyKeyword = { settings.removeNotifyKeyword(it) },
                     onRadioModel = { settings.setRadioModel(it) },
                     onLabelSize = { settings.setMapLabelSizeSp(it) },
                     onTextScale = { settings.setMapTextScale(it) },
@@ -894,6 +904,8 @@ private fun RailScreen(
     mapTextScale: Float,
     notifyEnabled: Boolean,
     notifyNewOnly: Boolean,
+    notifyKeywordOnly: Boolean,
+    notifyKeywords: List<NotifyKeyword>,
     notifyPermission: Boolean,
     radioModel: String,
     toolDevice: UsbDevice?,
@@ -921,6 +933,9 @@ private fun RailScreen(
     onToggleDebug: (Boolean) -> Unit,
     onToggleNotify: (Boolean) -> Unit,
     onToggleNotifyNewOnly: (Boolean) -> Unit,
+    onToggleNotifyKeywordOnly: (Boolean) -> Unit,
+    onAddNotifyKeyword: (KeywordField, String) -> Boolean,
+    onRemoveNotifyKeyword: (NotifyKeyword) -> Unit,
     onRadioModel: (String) -> Unit,
     onLabelSize: (Float) -> Unit,
     onTextScale: (Float) -> Unit,
@@ -992,9 +1007,11 @@ private fun RailScreen(
      * decoded; the notifier decides "new train only" vs "every report". */
     val appContext = LocalContext.current.applicationContext
     val notifier = remember { RailNotifier(appContext) }
-    LaunchedEffect(notifyEnabled, notifyNewOnly) {
+    LaunchedEffect(notifyEnabled, notifyNewOnly, notifyKeywordOnly, notifyKeywords) {
         if (!notifyEnabled) return@LaunchedEffect
-        repo.completeEvents.collect { notifier.onRecord(it, notifyNewOnly) }
+        repo.completeEvents.collect {
+            notifier.onRecord(it, notifyNewOnly, notifyKeywordOnly, notifyKeywords)
+        }
     }
 
     LaunchedEffect(tab) {
@@ -1380,6 +1397,8 @@ private fun RailScreen(
                     mapTextScale = mapTextScale,
                     notifyEnabled = notifyEnabled,
                     notifyNewOnly = notifyNewOnly,
+                    notifyKeywordOnly = notifyKeywordOnly,
+                    notifyKeywords = notifyKeywords,
                     notifyPermission = notifyPermission,
                     checkingUpdate = checkingUpdate,
                     onOpenBle = onOpenBle,
@@ -1390,6 +1409,9 @@ private fun RailScreen(
                     onToggleDebug = onToggleDebug,
                     onToggleNotify = onToggleNotify,
                     onToggleNotifyNewOnly = onToggleNotifyNewOnly,
+                    onToggleNotifyKeywordOnly = onToggleNotifyKeywordOnly,
+                    onAddNotifyKeyword = onAddNotifyKeyword,
+                    onRemoveNotifyKeyword = onRemoveNotifyKeyword,
                     onTestNotify = { notifier.test() },
                     trainStatus = trainStatus,
                     onUpdateTrainData = { scope.launch { trainRepo.update() } },
@@ -2730,6 +2752,7 @@ private fun RailMapSub(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsSub(
     linkState: LinkState,
@@ -2740,6 +2763,8 @@ private fun SettingsSub(
     mapTextScale: Float,
     notifyEnabled: Boolean,
     notifyNewOnly: Boolean,
+    notifyKeywordOnly: Boolean,
+    notifyKeywords: List<NotifyKeyword>,
     notifyPermission: Boolean,
     radioModel: String,
     checkingUpdate: Boolean,
@@ -2751,6 +2776,9 @@ private fun SettingsSub(
     onToggleDebug: (Boolean) -> Unit,
     onToggleNotify: (Boolean) -> Unit,
     onToggleNotifyNewOnly: (Boolean) -> Unit,
+    onToggleNotifyKeywordOnly: (Boolean) -> Unit,
+    onAddNotifyKeyword: (KeywordField, String) -> Boolean,
+    onRemoveNotifyKeyword: (NotifyKeyword) -> Unit,
     onRadioModel: (String) -> Unit,
     onTestNotify: () -> Unit,
     trainStatus: TrainDataStatus,
@@ -3131,6 +3159,128 @@ private fun SettingsSub(
                                 checked = notifyNewOnly,
                                 onCheckedChange = onToggleNotifyNewOnly
                             )
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().padding(top = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "仅关键词提醒",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp
+                                )
+                                Text(
+                                    "可添加多个车型或车号、车次关键词，例如 DJ、66666，点击关键词移除",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                            }
+                            Switch(
+                                checked = notifyKeywordOnly,
+                                onCheckedChange = onToggleNotifyKeywordOnly
+                            )
+                        }
+                        if (notifyKeywordOnly) {
+                            var keywordField by remember { mutableStateOf(KeywordField.MODEL) }
+                            var keywordInput by remember { mutableStateOf("") }
+                            var fieldMenuOpen by remember { mutableStateOf(false) }
+                            val trimmedKeyword = keywordInput.trim()
+                            val duplicateKeyword = notifyKeywords.any {
+                                it.field == keywordField &&
+                                    it.text.equals(trimmedKeyword, ignoreCase = true)
+                            }
+                            Row(
+                                Modifier.fillMaxWidth().padding(top = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box {
+                                    OutlinedButton(
+                                        onClick = { fieldMenuOpen = true },
+                                        contentPadding = PaddingValues(
+                                            horizontal = 10.dp, vertical = 0.dp
+                                        ),
+                                        modifier = Modifier.height(56.dp)
+                                    ) {
+                                        Text(keywordField.label, fontSize = 13.sp)
+                                        Icon(
+                                            Icons.Default.ArrowDropDown,
+                                            contentDescription = "选择关键词类型",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = fieldMenuOpen,
+                                        onDismissRequest = { fieldMenuOpen = false }
+                                    ) {
+                                        KeywordField.entries.forEach { f ->
+                                            DropdownMenuItem(
+                                                text = { Text(f.label) },
+                                                onClick = {
+                                                    keywordField = f
+                                                    fieldMenuOpen = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = keywordInput,
+                                    onValueChange = { keywordInput = it },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true,
+                                    placeholder = { Text("输入关键词", fontSize = 13.sp) },
+                                    textStyle = MaterialTheme.typography.bodyMedium
+                                )
+                                Button(
+                                    onClick = {
+                                        if (onAddNotifyKeyword(keywordField, keywordInput)) {
+                                            keywordInput = ""
+                                        }
+                                    },
+                                    enabled = trimmedKeyword.isNotEmpty() && !duplicateKeyword,
+                                    contentPadding = PaddingValues(
+                                        horizontal = 12.dp, vertical = 0.dp
+                                    ),
+                                    modifier = Modifier.height(56.dp)
+                                ) { Text("添加", fontSize = 13.sp) }
+                            }
+                            if (duplicateKeyword) {
+                                Text(
+                                    "这个关键词已经添加过了",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.outline,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
+                            }
+                            if (notifyKeywords.isNotEmpty()) {
+                                FlowRow(
+                                    Modifier.fillMaxWidth().padding(top = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    notifyKeywords.forEach { kw ->
+                                        FilterChip(
+                                            selected = false,
+                                            onClick = { onRemoveNotifyKeyword(kw) },
+                                            label = {
+                                                Text(
+                                                    "${kw.field.label} ${kw.text} ×",
+                                                    fontSize = 12.sp
+                                                )
+                                            }
+                                        )
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    "还没有关键词；添加后只有命中的记录会提醒。",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.outline,
+                                    modifier = Modifier.padding(top = 6.dp)
+                                )
+                            }
                         }
                         Row(
                             Modifier.fillMaxWidth().padding(top = 4.dp),

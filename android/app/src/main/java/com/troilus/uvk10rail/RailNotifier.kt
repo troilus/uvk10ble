@@ -59,11 +59,20 @@ class RailNotifier(private val context: Context) {
         manager.deleteNotificationChannel(OLD_CHANNEL_ID)
     }
 
-    /** Feed one freshly merged card; ignored unless notifications are on. */
-    fun onRecord(rec: RailRecord, newOnly: Boolean) {
+    /** Feed one freshly merged card; ignored unless notifications are on.
+     *  With [keywordOnly], only cards whose 车型 / 车次 / 车号 contain one of
+     *  [keywords] (case-insensitive substring) may alert; an empty list means
+     *  no alerts.  The 仅新车次 rule still applies on top of the filter. */
+    fun onRecord(
+        rec: RailRecord,
+        newOnly: Boolean,
+        keywordOnly: Boolean = false,
+        keywords: List<NotifyKeyword> = emptyList()
+    ) {
         if (!rec.isFullyDecoded) return
         val train = rec.displayTrain
         if (train.isEmpty() || train == "--") return
+        if (keywordOnly && !matchesKeyword(rec, keywords)) return
 
         if (newOnly) {
             if (!markNewTrain(train)) return
@@ -75,6 +84,23 @@ class RailNotifier(private val context: Context) {
         }
         post(rec, train)
     }
+
+    /** Any keyword is a case-insensitive substring of its own field. */
+    private fun matchesKeyword(rec: RailRecord, keywords: List<NotifyKeyword>): Boolean =
+        keywords.any { kw ->
+            val value = when (kw.field) {
+                KeywordField.MODEL ->
+                    if (rec.kind == RailRecord.Kind.TDCS) rec.locoType else rec.model
+                KeywordField.TRAIN -> rec.displayTrain
+                KeywordField.LOCO ->
+                    if (rec.kind == RailRecord.Kind.TDCS) {
+                        if (rec.locoNo > 0) rec.locoNo.toString() else ""
+                    } else {
+                        rec.registration
+                    }
+            }
+            value.isNotEmpty() && value.contains(kw.text, ignoreCase = true)
+        }
 
     /** True the first time this train is seen today. */
     private fun markNewTrain(train: String): Boolean {

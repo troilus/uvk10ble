@@ -83,6 +83,59 @@ class SettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_NOTIFY_NEW_ONLY, value).apply()
     }
 
+    /** 仅关键词提醒：只有车型 / 车次 / 车号命中关键词才推送。 */
+    private val _notifyKeywordOnly =
+        MutableStateFlow(prefs.getBoolean(KEY_NOTIFY_KEYWORD_ONLY, false))
+    val notifyKeywordOnly: StateFlow<Boolean> = _notifyKeywordOnly
+
+    fun setNotifyKeywordOnly(value: Boolean) {
+        _notifyKeywordOnly.value = value
+        prefs.edit().putBoolean(KEY_NOTIFY_KEYWORD_ONLY, value).apply()
+    }
+
+    private val _notifyKeywords = MutableStateFlow(loadNotifyKeywords())
+    val notifyKeywords: StateFlow<List<NotifyKeyword>> = _notifyKeywords
+
+    /** Adds one keyword; returns false for blank or duplicate (same field+text). */
+    fun addNotifyKeyword(field: KeywordField, raw: String): Boolean {
+        val text = raw.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ').trim()
+        if (text.isEmpty()) return false
+        val kw = NotifyKeyword(field, text)
+        val cur = _notifyKeywords.value
+        if (cur.any { it.key == kw.key }) return false
+        val next = cur + kw
+        _notifyKeywords.value = next
+        saveNotifyKeywords(next)
+        return true
+    }
+
+    fun removeNotifyKeyword(kw: NotifyKeyword) {
+        val next = _notifyKeywords.value.filterNot { it.key == kw.key }
+        if (next.size == _notifyKeywords.value.size) return
+        _notifyKeywords.value = next
+        saveNotifyKeywords(next)
+    }
+
+    private fun loadNotifyKeywords(): List<NotifyKeyword> {
+        val raw = prefs.getString(KEY_NOTIFY_KEYWORDS, "") ?: ""
+        val out = ArrayList<NotifyKeyword>()
+        for (line in raw.split('\n')) {
+            val tab = line.indexOf('\t')
+            if (tab <= 0) continue
+            val field = KeywordField.fromCode(line.substring(0, tab)) ?: continue
+            val text = line.substring(tab + 1).trim()
+            if (text.isEmpty()) continue
+            val kw = NotifyKeyword(field, text)
+            if (out.none { it.key == kw.key }) out.add(kw)
+        }
+        return out
+    }
+
+    private fun saveNotifyKeywords(list: List<NotifyKeyword>) {
+        val raw = list.joinToString("\n") { it.field.code + "\t" + it.text }
+        prefs.edit().putString(KEY_NOTIFY_KEYWORDS, raw).apply()
+    }
+
     /** 机型："" 未选择, "v1" = K5/K6 V1, "k1v3" = K1 / K5/K6 V3.
      *  The writing tools (固件工具 / 频率编辑器 / 电台设置) refuse to run
      *  until this is set, because every address and record layout depends on
@@ -104,6 +157,24 @@ class SettingsStore(context: Context) {
         const val KEY_MAP_TEXT_SCALE = "map_text_scale"
         const val KEY_NOTIFY_ENABLED = "notify_enabled"
         const val KEY_NOTIFY_NEW_ONLY = "notify_new_only"
+        const val KEY_NOTIFY_KEYWORD_ONLY = "notify_keyword_only"
+        const val KEY_NOTIFY_KEYWORDS = "notify_keywords"
         const val KEY_RADIO_MODEL = "radio_model"
     }
+}
+
+/** Which record field a notification keyword is matched against. */
+enum class KeywordField(val code: String, val label: String) {
+    MODEL("model", "车型"),
+    TRAIN("train", "车次"),
+    LOCO("loco", "车号");
+
+    companion object {
+        fun fromCode(code: String): KeywordField? = entries.firstOrNull { it.code == code }
+    }
+}
+
+/** One user-added keyword; [key] is the case-insensitive dedupe/remove key. */
+data class NotifyKeyword(val field: KeywordField, val text: String) {
+    val key: String get() = field.code + "\t" + text.uppercase(java.util.Locale.ROOT)
 }
