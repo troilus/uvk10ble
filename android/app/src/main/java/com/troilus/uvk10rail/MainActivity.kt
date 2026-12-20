@@ -1229,7 +1229,7 @@ private fun RailScreen(
                             scope.launch { drawerState.close() }
                         }
                         DrawerItem(
-                            label = "成就",
+                            label = "成就(测试)",
                             icon = Icons.Filled.EmojiEvents,
                             selected = screen == "achievements"
                         ) {
@@ -1299,7 +1299,7 @@ private fun RailScreen(
                                             screen == "lookup" && lookupLineIdx >= 0 ->
                                                 lookupLineName
                                             screen == "lookup" -> "时刻经由信息"
-                                            screen == "achievements" -> "成就"
+                                            screen == "achievements" -> "成就(测试)"
                                             screen == "settings" -> "设置"
                                             screen == "tools" -> "固件工具"
                                             screen == "channels" -> "频率编辑器"
