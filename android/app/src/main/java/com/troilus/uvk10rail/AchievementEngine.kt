@@ -286,9 +286,11 @@ class AchievementEngine(
         for (r in records) {
             if (r.kind == RailRecord.Kind.LBJ) {
                 val s = r.lbjCard() ?: continue
-                items.add(Triple(r, s, s.timeMs))
+                items.add(Triple<RailRecord, LbjCardSnap?, Long>(r, s, s.timeMs))
             } else {
-                items.add(Triple(r, null, if (r.firstTimeMs > 0L) r.firstTimeMs else r.timeMs))
+                items.add(Triple<RailRecord, LbjCardSnap?, Long>(
+                    r, null, if (r.firstTimeMs > 0L) r.firstTimeMs else r.timeMs
+                ))
             }
         }
         items.sortBy { it.third }
