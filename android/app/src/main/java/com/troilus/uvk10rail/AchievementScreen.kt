@@ -188,7 +188,6 @@ fun AchievementScreen(engine: AchievementEngine) {
                     revision = catalog.revision,
                     updated = catalog.updated,
                     userName = profile.name,
-                    owner = profile.owner,
                     refreshing = refreshing,
                     message = message,
                     onRefresh = {
@@ -216,7 +215,7 @@ fun AchievementScreen(engine: AchievementEngine) {
                         onClick = {
                             AchievementShare.shareSummary(
                                 context, catalog, state, unlockedCount, totalPoints,
-                                profile.name, profile.owner
+                                profile.name
                             )
                         },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -332,7 +331,7 @@ fun AchievementScreen(engine: AchievementEngine) {
             onShare = {
                 AchievementShare.shareAchievement(
                     context, selected, unlockedAt, engine.hitCount(selected.id),
-                    unlockedCount, catalog.achievements.size, profile.name, profile.owner
+                    unlockedCount, catalog.achievements.size, profile.name
                 )
             },
             onDismiss = { selectedId = "" }
@@ -387,7 +386,6 @@ private fun SummaryCard(
     revision: Int,
     updated: String,
     userName: String,
-    owner: String,
     refreshing: Boolean,
     message: String,
     onRefresh: () -> Unit
@@ -399,7 +397,7 @@ private fun SummaryCard(
     ) {
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
             Text(
-                "用户：${userName.ifEmpty { "未设置用户名" }} · ID ${owner.take(8).ifEmpty { "—" }}",
+                "用户：${userName.ifEmpty { "未设置用户名" }}",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = Color(0xFF1565C0)
@@ -886,8 +884,7 @@ object AchievementShare {
         hits: Int,
         unlocked: Int,
         total: Int,
-        userName: String,
-        owner: String
+        userName: String
     ) {
         val w = 1080
         val h = 1440
@@ -942,8 +939,7 @@ object AchievementShare {
             w / 2f, panelTop + 198f,
             textPaint(30f, color = 0xCCFFFFFF.toInt())
         )
-        val who = (if (userName.isNotEmpty()) userName else "未设置用户名") +
-            " · ID " + (if (owner.length >= 8) owner.take(8) else owner.ifEmpty { "—" })
+        val who = if (userName.isNotEmpty()) userName else "未设置用户名"
         c.drawText(who, w / 2f, 1384f, textPaint(30f, color = 0xD9FFFFFF.toInt()))
         c.drawText(
             "lbj.xanyi.eu.org/achievements",
@@ -965,8 +961,7 @@ object AchievementShare {
         state: AchievementState,
         unlocked: Int,
         points: Int,
-        userName: String,
-        owner: String
+        userName: String
     ) {
         val w = 1080
         val h = 1440
@@ -981,8 +976,7 @@ object AchievementShare {
         c.drawText("🏆", w / 2f, 360f, textPaint(170f))
         c.drawText("$unlocked / ${catalog.achievements.size}", w / 2f, 520f, textPaint(110f, bold = true))
         c.drawText("已解锁成就 · $points 点", w / 2f, 590f, textPaint(40f, color = 0xE6FFFFFF.toInt()))
-        val who = (if (userName.isNotEmpty()) userName else "未设置用户名") +
-            " · ID " + (if (owner.length >= 8) owner.take(8) else owner.ifEmpty { "—" })
+        val who = if (userName.isNotEmpty()) userName else "未设置用户名"
         c.drawText(who, w / 2f, 640f, textPaint(32f, color = 0xD9FFFFFF.toInt()))
 
         val p = if (catalog.achievements.isEmpty()) 0f

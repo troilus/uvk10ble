@@ -120,6 +120,8 @@ class AchievementEngine(
     private var timetableBackfilling = false
     /** Card ids already resolved against the timetable (one lookup per card). */
     private val trainResolved = HashSet<String>()
+    /** Per merged card: which stats/tallies/hits it already contributed. */
+    private val cardStates = HashMap<String, CardState>()
     /** Event time for tally first-seen stamps. */
     private var currentAt = 0L
 
@@ -263,26 +265,49 @@ class AchievementEngine(
 
     /** Feed one freshly ingested page (new card or merge into an existing one). */
     fun onEvent(ev: RailEvent) {
-        val summary = summaryOf(ev.record)
-        /* 达成次数 is counted per newly arrived page (re-delivered pages are
-         * flagged pageAdded = false by the repository). */
-        if (ev.pageAdded) countHits(buildPageFacts(ev.incoming), ev.record.timeMs, summary)
-        applyEvent(ev.record, ev.incoming, ev.isNewCard, ev.becameComplete)
+        val rec = ev.record
+        val snap = if (rec.kind == RailRecord.Kind.LBJ) rec.lbjCard() else null
+        if (rec.kind == RailRecord.Kind.LBJ && snap == null) return
+        val summary = summaryOf(rec)
+        /* The merged card is the unit: re-delivered pages and extra frames can
+         * never count twice, because applyCardSnapshot only adds what the card
+         * has not contributed yet. */
+        applyCardSnapshot(rec, snap, dry = false, summary = summary)
         updatedAt = System.currentTimeMillis()
-        evaluate(notify = true, at = ev.record.timeMs, summary = summary)
+        evaluate(notify = true, at = if (snap != null) snap.timeMs else rec.timeMs, summary = summary)
         publish()
         scheduleSave()
-        resolveTrainInfo(ev.record)
+        resolveTrainInfo(rec)
     }
 
     /** First run after upgrading: fold the records already on disk into stats. */
     fun ensureBackfilled(records: List<RailRecord>) {
-        if (backfilled) return
-        for (r in records.sortedBy { it.timeMs }) {
+        val items = ArrayList<Triple<RailRecord, LbjCardSnap?, Long>>(records.size)
+        for (r in records) {
+            if (r.kind == RailRecord.Kind.LBJ) {
+                val s = r.lbjCard() ?: continue
+                items.add(Triple(r, s, s.timeMs))
+            } else {
+                items.add(Triple(r, null, if (r.firstTimeMs > 0L) r.firstTimeMs else r.timeMs))
+            }
+        }
+        items.sortBy { it.third }
+        if (backfilled) {
+            /* Restored cards: mark what the saved stats already contain without
+             * changing them, so a later page merging into them only adds deltas. */
+            for ((r, s, _) in items) {
+                val key = if (r.kind == RailRecord.Kind.LBJ) "lbj:${s!!.id}" else "tdcs:${r.id}"
+                if (!cardStates.containsKey(key)) {
+                    applyCardSnapshot(r, s, dry = true, summary = summaryOf(r))
+                }
+                if (timetableVersion.isNotEmpty() && r.trainNumber > 0) trainResolved.add(r.id)
+            }
+            return
+        }
+        for ((r, s, _) in items) {
             val summary = summaryOf(r)
-            countHits(buildPageFacts(r), r.timeMs, summary)
-            applyEvent(r, null, isNew = true, becameComplete = r.isFullyDecoded)
-            evaluate(notify = false, at = r.timeMs, summary = summary)
+            applyCardSnapshot(r, s, dry = false, summary = summary)
+            evaluate(notify = false, at = if (s != null) s.timeMs else r.timeMs, summary = summary)
         }
         backfilled = true
         updatedAt = System.currentTimeMillis()
@@ -667,164 +692,182 @@ class AchievementEngine(
         return CollectionInfo(percent.coerceIn(0.0, 1.0), collected, missing)
     }
 
-    /* ---------------------------- page facts ------------------------------- */
+    /* ---------------------------- card facts ------------------------------- */
 
-    /** Facts of the page that just arrived, used by repeatable achievements. */
-    private class PageFacts {
+    /** Facts of one merged card, used by repeatable achievements. */
+    private class CardFacts {
         val nums = HashMap<String, Double>()
         val sets = HashMap<String, Set<String>>()
+        var rssiMin: Double? = null
+        var rssiMax: Double? = null
     }
 
-    private fun buildPageFacts(inc: RailRecord): PageFacts {
-        val p = PageFacts()
-        val rssi = inc.rssi.toDouble()
-        p.nums["page.rssi"] = rssi
-        if (inc.kind == RailRecord.Kind.LBJ) {
-            p.nums["page.lbj"] = 1.0
-            p.nums["page.lbj.rssi"] = rssi
-            if (inc.hasShort) p.nums["page.lbj.short"] = 1.0
-            if (inc.hasDetail) p.nums["page.lbj.detail"] = 1.0
-            if (inc.bcd.length >= 65) {
-                p.nums["page.lbj.merged"] = 1.0
-                if (!inc.bcd.contains('?')) p.nums["page.lbj.cleanMerged"] = 1.0
-            }
-            if (inc.quality == 1) p.nums["page.lbj.lowq"] = 1.0
-            if (inc.isRawOnly) p.nums["page.lbj.raw"] = 1.0
-            if (inc.hasDetail && !inc.hasShort && inc.sessTrainKey.isNotEmpty()) {
-                p.nums["page.lbj.borrowed"] = 1.0
-            }
-            if (inc.address != 0u && inc.address !in 1233999u..1234002u) {
-                p.nums["page.lbj.unknownAddr"] = 1.0
-            }
-            if (rssi <= -90.0 && inc.quality == 0 && inc.hasShort) {
-                p.nums["page.lbj.weakSignal"] = 1.0
-            }
-            inc.speed.trim().toIntOrNull()?.let {
-                p.nums["page.lbj.speed"] = it.toDouble()
-                if (it == 0) p.nums["page.lbj.zeroSpeed"] = 1.0
-            }
-            inc.km.trim().toDoubleOrNull()?.let { p.nums["page.lbj.km"] = it }
-            when (inc.direction) {
-                "上行" -> p.nums["page.lbj.up"] = 1.0
-                "下行" -> p.nums["page.lbj.down"] = 1.0
-            }
-        } else {
-            p.nums["page.tdcs"] = 1.0
-            p.nums["page.tdcs.rssi"] = rssi
-            if (inc.testFrame) {
-                p.nums["page.tdcs.test"] = 1.0
-            } else {
-                if (inc.isFullyDecoded) p.nums["page.tdcs.full"] = 1.0
-                inc.speed.trim().toIntOrNull()?.let {
-                    p.nums["page.tdcs.speed"] = it.toDouble()
-                    if (it == 0) p.nums["page.tdcs.zeroSpeed"] = 1.0
-                }
-                p.nums["page.tdcs.weight"] = inc.weight.toDouble()
-                p.nums["page.tdcs.cars"] = inc.cars.toDouble()
-                p.nums["page.tdcs.length"] = inc.length10 / 10.0
-                if (inc.kmValid) {
-                    p.nums["page.tdcs.km"] = inc.kmAbs / 1000.0
-                    if (inc.kmNeg) p.nums["page.tdcs.kmNeg"] = 1.0
-                    if (inc.kmInc) p.nums["page.tdcs.kmUp"] = 1.0
-                    else p.nums["page.tdcs.kmDown"] = 1.0
-                }
-                when (inc.direction) {
-                    "上行" -> p.nums["page.tdcs.up"] = 1.0
-                    "下行" -> p.nums["page.tdcs.down"] = 1.0
-                }
-            }
-        }
-        /* 特殊数字只按本页自己的字段算（短页没有车号，详情页没有车次）。 */
-        if (inc.trainNumber > 0) {
-            val s = inc.trainNumber.toString()
-            if (isRepdigit(s)) p.nums["page.trainRepdigit"] = 1.0
-            if (isSequential(s)) p.nums["page.trainSeq"] = 1.0
-            if (isPalindrome(s)) p.nums["page.trainPalindrome"] = 1.0
-            if (s.length >= 3 && inc.trainNumber % 100 == 0) p.nums["page.trainRound"] = 1.0
-            if (s.length >= 4 && inc.trainNumber % 1000 == 0) p.nums["page.trainRound1000"] = 1.0
-        }
-        val locoNo = when (inc.kind) {
-            RailRecord.Kind.LBJ -> {
-                val reg = inc.registration
-                if (reg.length == 8 && reg.all { it.isDigit() }) reg.substring(3).toIntOrNull() ?: 0
-                else 0
-            }
-            RailRecord.Kind.TDCS -> inc.locoNo
+    /** What one merged card has already contributed (so a newer page that
+     *  merges into it never counts the card again). */
+    private class CardState {
+        var counted = false
+        var short = false
+        var detail = false
+        var full = false
+        var up = false
+        var down = false
+        var zeroSpeed = false
+        var weak = false
+        var kmNeg = false
+        var kmUp = false
+        var kmDown = false
+        var test = false
+        var timeDone = false
+        val tallies = HashMap<String, MutableSet<String>>()
+        val hits = HashMap<String, Int>()
+    }
+
+    private fun addTimeFacts(nums: HashMap<String, Double>, ms: Long) {
+        val cal = Calendar.getInstance().apply { timeInMillis = ms }
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        if (hour in 0..4) nums["page.night"] = 1.0
+        if (hour in 5..6) nums["page.dawn"] = 1.0
+        if (hour in 18..19) nums["page.dusk"] = 1.0
+        val dow = cal.get(Calendar.DAY_OF_WEEK)
+        if (dow == Calendar.SATURDAY || dow == Calendar.SUNDAY) nums["page.weekend"] = 1.0
+    }
+
+    private fun addNumFacts(
+        nums: HashMap<String, Double>,
+        trainNo: Int,
+        locoNo: Int,
+        kmDigits: String?,
+        kmValue: Double?
+    ) {
+        if (trainNo > 0) {
+            val s = trainNo.toString()
+            if (isRepdigit(s)) nums["page.trainRepdigit"] = 1.0
+            if (isSequential(s)) nums["page.trainSeq"] = 1.0
+            if (isPalindrome(s)) nums["page.trainPalindrome"] = 1.0
+            if (s.length >= 3 && trainNo % 100 == 0) nums["page.trainRound"] = 1.0
+            if (s.length >= 4 && trainNo % 1000 == 0) nums["page.trainRound1000"] = 1.0
         }
         if (locoNo > 0) {
             val s = locoNo.toString()
-            if (isRepdigit(s)) p.nums["page.locoRepdigit"] = 1.0
-            if (isSequential(s)) p.nums["page.locoSeq"] = 1.0
-            if (isPalindrome(s)) p.nums["page.locoPalindrome"] = 1.0
-            if (isAbab(s)) p.nums["page.locoAbab"] = 1.0
-            if (isAabb(s)) p.nums["page.locoAabb"] = 1.0
-            if (s.length >= 3 && locoNo % 100 == 0) p.nums["page.locoRound"] = 1.0
-            if (s.length >= 4 && locoNo % 1000 == 0) p.nums["page.locoRound1000"] = 1.0
+            if (isRepdigit(s)) nums["page.locoRepdigit"] = 1.0
+            if (isSequential(s)) nums["page.locoSeq"] = 1.0
+            if (isPalindrome(s)) nums["page.locoPalindrome"] = 1.0
+            if (isAbab(s)) nums["page.locoAbab"] = 1.0
+            if (isAabb(s)) nums["page.locoAabb"] = 1.0
+            if (s.length >= 3 && locoNo % 100 == 0) nums["page.locoRound"] = 1.0
+            if (s.length >= 4 && locoNo % 1000 == 0) nums["page.locoRound1000"] = 1.0
         }
-        val model = when (inc.kind) {
-            RailRecord.Kind.LBJ -> if (inc.model != "--") inc.model else ""
-            RailRecord.Kind.TDCS -> {
-                val m = inc.locoType.substringBefore(" (").trim()
-                if (HEX_FALLBACK.matches(m)) "" else m
+        val d = kmDigits
+        val v = kmValue
+        if (d != null && v != null) {
+            if (isRepdigit(d)) nums["page.kmRepdigit"] = 1.0
+            if (isSequential(d)) nums["page.kmSeq"] = 1.0
+            if (isPalindrome(d)) nums["page.kmPalindrome"] = 1.0
+            if (abs(v - Math.rint(v)) < 1e-6) {
+                val k = Math.rint(v).toLong()
+                nums["page.kmWhole"] = 1.0
+                if (k >= 100 && k % 100 == 0L) nums["page.kmRound100"] = 1.0
+                if (k >= 1000 && k % 1000 == 0L) nums["page.kmRound1000"] = 1.0
             }
         }
-        if (model.isNotEmpty() && locoNo > 0) {
-            val matched = _catalog.value.namedLocos
-                .filter { it.matches(model, locoNo) }
-                .map { it.key }
-            if (matched.isNotEmpty()) p.sets["pageNamed"] = matched.toSet()
+    }
+
+    private fun buildLbjCardFacts(snap: LbjCardSnap): CardFacts {
+        val p = CardFacts()
+        val nums = p.nums
+        val s = snap.short
+        val d = snap.detail
+        nums["page.lbj"] = 1.0
+        p.rssiMin = snap.rssiMin.toDouble()
+        p.rssiMax = snap.rssiMax.toDouble()
+        if (s != null) {
+            nums["page.lbj.short"] = 1.0
+            s.speed.toIntOrNull()?.let {
+                nums["page.lbj.speed"] = it.toDouble()
+                if (it == 0) nums["page.lbj.zeroSpeed"] = 1.0
+            }
+            s.km.toDoubleOrNull()?.let { nums["page.lbj.km"] = it }
+            when (s.direction) {
+                "上行" -> nums["page.lbj.up"] = 1.0
+                "下行" -> nums["page.lbj.down"] = 1.0
+            }
+        }
+        if (d != null) nums["page.lbj.detail"] = 1.0
+        var locoNo = 0
+        if (d != null && d.registration.length == 8 && d.registration.all { it.isDigit() }) {
+            locoNo = d.registration.substring(3).toIntOrNull() ?: 0
+            if (locoNo > 0) {
+                val matched = _catalog.value.namedLocos
+                    .filter { it.matches(d.model, locoNo) }
+                    .map { it.key }
+                if (matched.isNotEmpty()) p.sets["pageNamed"] = matched.toSet()
+            }
         }
         var kmDigits: String? = null
         var kmValue: Double? = null
-        if (inc.kind == RailRecord.Kind.LBJ) {
-            val raw = inc.km.trim()
+        if (s != null) {
+            val raw = s.km.trim()
             val v = raw.toDoubleOrNull()
-            val d = raw.filter { it.isDigit() }
-            if (v != null && d.length >= 3) {
-                kmDigits = d
+            val digits = raw.filter { it.isDigit() }
+            if (v != null && digits.length >= 3) {
+                kmDigits = digits
                 kmValue = v
             }
-        } else if (inc.kmValid) {
-            kmDigits = (inc.kmAbs / 1000).toString() +
-                String.format(Locale.US, "%03d", inc.kmAbs % 1000)
-            kmValue = inc.kmAbs / 1000.0
         }
-        val kd = kmDigits
-        val kv = kmValue
-        if (kd != null && kv != null) {
-            if (isRepdigit(kd)) p.nums["page.kmRepdigit"] = 1.0
-            if (isSequential(kd)) p.nums["page.kmSeq"] = 1.0
-            if (isPalindrome(kd)) p.nums["page.kmPalindrome"] = 1.0
-            if (abs(kv - Math.rint(kv)) < 1e-6) {
-                val k = Math.rint(kv).toLong()
-                p.nums["page.kmWhole"] = 1.0
-                if (k >= 100 && k % 100 == 0L) p.nums["page.kmRound100"] = 1.0
-                if (k >= 1000 && k % 1000 == 0L) p.nums["page.kmRound1000"] = 1.0
-            }
-        }
-        val cal = Calendar.getInstance().apply { timeInMillis = inc.timeMs }
-        val hour = cal.get(Calendar.HOUR_OF_DAY)
-        if (hour in 0..4) p.nums["page.night"] = 1.0
-        if (hour in 5..6) p.nums["page.dawn"] = 1.0
-        if (hour in 18..19) p.nums["page.dusk"] = 1.0
-        val dow = cal.get(Calendar.DAY_OF_WEEK)
-        if (dow == Calendar.SATURDAY || dow == Calendar.SUNDAY) p.nums["page.weekend"] = 1.0
+        addNumFacts(nums, s?.trainNumber ?: 0, locoNo, kmDigits, kmValue)
+        addTimeFacts(nums, snap.timeMs)
         return p
     }
 
-    private fun countHits(p: PageFacts, at: Long, summary: String) {
-        val cat = _catalog.value
-        if (cat.achievements.isEmpty()) return
-        for (def in cat.achievements) {
-            val rep = def.rule.repeat ?: continue
-            if (repeatSatisfied(rep, p)) {
-                hits[def.id] = (hits[def.id] ?: 0) + 1
-                addWitness(def.id, at, summary)
+    private fun buildTdcsCardFacts(rec: RailRecord): CardFacts {
+        val p = CardFacts()
+        val nums = p.nums
+        nums["page.tdcs"] = 1.0
+        nums["page.tdcs.rssi"] = rec.rssi.toDouble()
+        if (rec.testFrame) {
+            nums["page.tdcs.test"] = 1.0
+        } else {
+            if (tdcsCardFull(rec)) nums["page.tdcs.full"] = 1.0
+            rec.speed.trim().toIntOrNull()?.let {
+                nums["page.tdcs.speed"] = it.toDouble()
+                if (it == 0) nums["page.tdcs.zeroSpeed"] = 1.0
+            }
+            nums["page.tdcs.weight"] = rec.weight.toDouble()
+            nums["page.tdcs.cars"] = rec.cars.toDouble()
+            nums["page.tdcs.length"] = rec.length10 / 10.0
+            if (rec.kmValid) {
+                if (rec.kmNeg) nums["page.tdcs.kmNeg"] = 1.0
+                if (rec.kmInc) nums["page.tdcs.kmUp"] = 1.0
+                else nums["page.tdcs.kmDown"] = 1.0
+                if (!rec.kmNeg) nums["page.tdcs.km"] = rec.kmAbs / 1000.0
+            }
+            var kmDigits: String? = null
+            var kmValue: Double? = null
+            if (rec.kmValid && !rec.kmNeg) {
+                kmDigits = (rec.kmAbs / 1000).toString() +
+                    String.format(Locale.US, "%03d", rec.kmAbs % 1000)
+                kmValue = rec.kmAbs / 1000.0
+            }
+            addNumFacts(nums, rec.trainNumber, rec.locoNo, kmDigits, kmValue)
+            val model = rec.locoType.substringBefore(" (").trim()
+            if (model.isNotEmpty() && rec.locoNo > 0 && !HEX_FALLBACK.matches(model)) {
+                val matched = _catalog.value.namedLocos
+                    .filter { it.matches(model, rec.locoNo) }
+                    .map { it.key }
+                if (matched.isNotEmpty()) p.sets["pageNamed"] = matched.toSet()
             }
         }
+        addTimeFacts(nums, if (rec.firstTimeMs > 0L) rec.firstTimeMs else rec.timeMs)
+        return p
     }
 
-    private fun repeatSatisfied(c: AchievementCond, p: PageFacts): Boolean {
+    private fun tdcsCardFull(rec: RailRecord): Boolean =
+        !rec.testFrame && rec.trainClass.isNotEmpty() &&
+            rec.sig != "--" && rec.sig != "未知" &&
+            rec.sigType != "--" && rec.sigType != "未知" &&
+            rec.kmValid && rec.cars > 0 && rec.locoNo > 0 && rec.station > 0
+
+    private fun repeatSatisfied(c: AchievementCond, p: CardFacts): Boolean {
         if (c.set.isNotEmpty()) {
             val s = p.sets[c.set] ?: emptySet()
             if (c.any.isNotEmpty() && c.any.none { s.contains(it) }) return false
@@ -832,8 +875,15 @@ class AchievementEngine(
             return true
         }
         if (c.metric.isEmpty()) return true
-        /* A page fact this kind of page does not carry must not match (0
-         * would wrongly satisfy negative targets like RSSI >= -50). */
+        /* LBJ cards carry both valid halves: a weak-signal threshold looks at
+         * the weakest half, a strong-signal threshold at the strongest. */
+        if (c.metric == "page.lbj.rssi") {
+            val v = if (c.op == "<=" || c.op == "<") p.rssiMin else p.rssiMax
+            if (v == null) return false
+            return compare(v, c.op, c.target)
+        }
+        /* A fact this kind of card does not carry must not match (0 would
+         * wrongly satisfy negative targets like RSSI >= -50). */
         val cur = p.nums[c.metric] ?: return false
         return compare(cur, c.op, c.target)
     }
@@ -841,61 +891,382 @@ class AchievementEngine(
     /** How many times a repeatable achievement has been achieved so far. */
     fun hitCount(id: String): Int = hits[id] ?: 0
 
-    private fun applyEvent(
-        rec: RailRecord,
-        inc: RailRecord?,
-        isNew: Boolean,
-        becameComplete: Boolean
-    ) {
-        val t = inc?.timeMs ?: rec.timeMs
-        currentAt = t
-        val cal = Calendar.getInstance().apply { timeInMillis = t }
-        val hour = cal.get(Calendar.HOUR_OF_DAY)
-        val dow = cal.get(Calendar.DAY_OF_WEEK)
-        val day = String.format(
+    private fun dayKeyOf(ms: Long): String {
+        val cal = Calendar.getInstance().apply { timeInMillis = ms }
+        return String.format(
             Locale.US, "%04d-%02d-%02d",
             cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH)
         )
-        if (isNew) {
-            add("count.all", 1.0)
-            days[day] = (days[day] ?: 0) + 1
-            hours = hours or (1 shl hour)
-            if (hour in 0..4) add("time.night", 1.0)
-            if (hour in 5..6) add("time.dawn", 1.0)
-            if (hour in 18..19) add("time.dusk", 1.0)
-            if (dow == Calendar.SATURDAY || dow == Calendar.SUNDAY) add("time.weekend", 1.0)
-            if ((counters["time.firstAt"] ?: 0.0) <= 0.0) counters["time.firstAt"] = t.toDouble()
+    }
+
+    private fun stampCardTime(cs: CardState, at: Long, daySet: String, dry: Boolean) {
+        if (cs.timeDone) return
+        cs.timeDone = true
+        if (dry) return
+        val cal = Calendar.getInstance().apply { timeInMillis = at }
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        val dow = cal.get(Calendar.DAY_OF_WEEK)
+        val day = dayKeyOf(at)
+        days[day] = (days[day] ?: 0) + 1
+        hours = hours or (1 shl hour)
+        if (hour in 0..4) add("time.night", 1.0)
+        if (hour in 5..6) add("time.dawn", 1.0)
+        if (hour in 18..19) add("time.dusk", 1.0)
+        if (dow == Calendar.SATURDAY || dow == Calendar.SUNDAY) add("time.weekend", 1.0)
+        if ((counters["time.firstAt"] ?: 0.0) <= 0.0) counters["time.firstAt"] = at.toDouble()
+        setsAdd(daySet, day)
+    }
+
+    private fun cardTally(cs: CardState, kind: String, item: String, at: Long, dry: Boolean) {
+        if (item.isEmpty()) return
+        val s = cs.tallies.getOrPut(kind) { HashSet() }
+        if (s.add(item) && !dry) tally(kind, item, at)
+    }
+
+    private fun applyTrainTypeCard(tt: String, cs: CardState, at: Long, dry: Boolean) {
+        if (tt.isEmpty()) return
+        if (!dry) setsAdd("trainTypes", tt)
+        cardTally(cs, "trainTypes", tt, at, dry)
+        when {
+            tt.contains("班列") -> {
+                if (!dry) {
+                    setsAdd("trainTypesB", tt)
+                    setsAdd("trainTypesFreight", tt)
+                }
+                cardTally(cs, "trainTypesB", tt, at, dry)
+                cardTally(cs, "trainTypesFreight", tt, at, dry)
+            }
+            tt.contains("货物") || tt.contains("重载") || tt.contains("煤炭") ||
+                tt.contains("石油") || tt.contains("冷藏") || tt.contains("超限") ||
+                tt.contains("直达") || tt.contains("自备车") || tt.contains("抢险") ||
+                tt.contains("回送") -> {
+                if (!dry) setsAdd("trainTypesFreight", tt)
+                cardTally(cs, "trainTypesFreight", tt, at, dry)
+            }
+            tt.contains("旅客") || tt.contains("普快") || tt.contains("普客") ||
+                tt.contains("普慢") || tt.contains("通勤") || tt.contains("旅游") ||
+                tt.contains("市郊") -> {
+                if (!dry) setsAdd("trainTypesPassenger", tt)
+                cardTally(cs, "trainTypesPassenger", tt, at, dry)
+            }
+            tt.contains("检测") || tt.contains("确认") || tt.contains("试运转") ||
+                tt.contains("快运") -> {
+                if (!dry) setsAdd("trainTypesSpecial", tt)
+                cardTally(cs, "trainTypesSpecial", tt, at, dry)
+            }
         }
-        when (rec.kind) {
-            RailRecord.Kind.LBJ -> applyLbj(rec, inc, isNew, becameComplete, day)
-            RailRecord.Kind.TDCS -> applyTdcs(rec, inc, isNew, becameComplete, day)
-        }
-        /* A TDCS test frame carries no trustworthy train/loco/km data. */
-        if (rec.kind == RailRecord.Kind.TDCS && rec.testFrame) return
-        checkSpecialNumbers(rec)
-        /* 车次类型：LBJ 无前缀的短页先不记，等详情/前缀到了再算，免得同一个
-         * 车次先按数字区间记一种类型、前缀到了又记另一种。 */
-        if (rec.kind == RailRecord.Kind.TDCS || rec.trainPrefix.isNotEmpty() || rec.hasDetail) {
-            val tt = rec.trainType
-            if (tt.isNotEmpty()) {
-                setsAdd("trainTypes", tt)
-                tally("trainTypes", tt, t)
-                when {
-                    tt.contains("班列") -> {
-                        setsAdd("trainTypesB", tt)
-                        setsAdd("trainTypesFreight", tt)
-                    }
-                    tt.contains("货物") || tt.contains("重载") || tt.contains("煤炭") ||
-                        tt.contains("石油") || tt.contains("冷藏") || tt.contains("超限") ||
-                        tt.contains("直达") || tt.contains("自备车") || tt.contains("抢险") ||
-                        tt.contains("回送") -> setsAdd("trainTypesFreight", tt)
-                    tt.contains("旅客") || tt.contains("普快") || tt.contains("普客") ||
-                        tt.contains("普慢") || tt.contains("通勤") || tt.contains("旅游") ||
-                        tt.contains("市郊") -> setsAdd("trainTypesPassenger", tt)
-                    tt.contains("检测") || tt.contains("确认") || tt.contains("试运转") ||
-                        tt.contains("快运") -> setsAdd("trainTypesSpecial", tt)
+    }
+
+    private fun applyCardHits(
+        cs: CardState, facts: CardFacts, at: Long, summary: String, dry: Boolean
+    ) {
+        for (def in _catalog.value.achievements) {
+            val rep = def.rule.repeat ?: continue
+            if (cs.hits.containsKey(def.id)) continue
+            if (repeatSatisfied(rep, facts)) {
+                cs.hits[def.id] = 1
+                if (!dry) {
+                    hits[def.id] = (hits[def.id] ?: 0) + 1
+                    addWitness(def.id, at, summary)
                 }
             }
+        }
+    }
+
+    /** One merged LBJ card: latest valid short half + latest valid detail half. */
+    private fun applyLbjCard(snap: LbjCardSnap, dry: Boolean, summary: String) {
+        val key = "lbj:${snap.id}"
+        val cs = cardStates.getOrPut(key) { CardState() }
+        val at = snap.timeMs
+        currentAt = at
+        val day = dayKeyOf(at)
+        val s = snap.short
+        val d = snap.detail
+        if (!cs.counted) {
+            cs.counted = true
+            if (!dry) {
+                add("count.all", 1.0)
+                add("count.lbj", 1.0)
+            }
+        }
+        stampCardTime(cs, at, "lbjDays", dry)
+        if (s != null) {
+            if (!cs.short) {
+                cs.short = true
+                if (!dry) add("lbj.short", 1.0)
+            }
+            when (s.direction) {
+                "上行" -> if (!cs.up) {
+                    cs.up = true
+                    if (!dry) {
+                        add("lbj.up", 1.0)
+                        setsAdd("lbjDirDays", "$day|up")
+                    }
+                }
+                "下行" -> if (!cs.down) {
+                    cs.down = true
+                    if (!dry) {
+                        add("lbj.down", 1.0)
+                        setsAdd("lbjDirDays", "$day|down")
+                    }
+                }
+            }
+            val sp = s.speed.toIntOrNull()
+            if (sp != null && sp == 0 && !cs.zeroSpeed) {
+                cs.zeroSpeed = true
+                if (!dry) add("lbj.zeroSpeed", 1.0)
+            }
+            if (!dry) {
+                sp?.let { maxCounter("lbj.maxSpeed", it.toDouble()) }
+                s.km.toDoubleOrNull()?.let { maxCounter("lbj.maxKm", it) }
+                if (s.trainKey.isNotEmpty()) setsAdd("lbjTrains", s.trainKey)
+                if (s.trainNumber > 0) {
+                    setsAdd("lbjTrainNums", s.trainNumber.toString())
+                    setsAdd("allTrains", RailTrainType.displayTrain(d?.prefix ?: "", s.trainKey))
+                }
+                if (s.address != 0) setsAdd("lbjAddrs", s.address.toString())
+            }
+            cardTally(cs, "lbjTrains", s.trainKey, at, dry)
+            if (s.address != 0) cardTally(cs, "lbjAddrs", s.address.toString(), at, dry)
+        }
+        if (d != null) {
+            if (!cs.detail) {
+                cs.detail = true
+                if (!dry) add("lbj.detail", 1.0)
+            }
+            if (!dry) {
+                setsAdd("lbjModels", d.model)
+                setsAdd("models", d.model)
+                val m = d.model.uppercase(Locale.ROOT)
+                when {
+                    m.startsWith("SS") -> setsAdd("lbjSeriesSS", d.model)
+                    m.startsWith("DF") -> setsAdd("lbjSeriesDF", d.model)
+                    m.startsWith("HX") -> setsAdd("lbjSeriesHX", d.model)
+                    m.startsWith("FX") || m.startsWith("CR") || m.startsWith("CJ") ->
+                        setsAdd("lbjSeriesFX", d.model)
+                }
+                if (d.prefix.isNotEmpty()) setsAdd("lbjPrefixes", d.prefix)
+                if (d.registration.isNotEmpty()) setsAdd("lbjRegs", d.registration)
+                if (d.routeName.isNotEmpty()) {
+                    setsAdd("lbjRoutes", d.routeName)
+                    setsAdd("routes", d.routeName)
+                }
+                maxCounter("geo.latMax", d.latitude)
+                minCounter("geo.latMin", d.latitude)
+                maxCounter("geo.lonMax", d.longitude)
+                minCounter("geo.lonMin", d.longitude)
+                if (d.registration.length == 8 && d.registration.all { it.isDigit() }) {
+                    val locoNo = d.registration.substring(3).toIntOrNull() ?: 0
+                    if (locoNo > 0) {
+                        setsAdd("lbjLocoNos", locoNo.toString())
+                        if (setsAdd("locoKeys", d.model.uppercase(Locale.ROOT) + "-" + locoNo)) {
+                            namedDirty = true
+                            val hit = _catalog.value.namedLocos
+                                .firstOrNull { it.matches(d.model, locoNo) }
+                            if (hit != null) tally("namedLocos", hit.key)
+                        }
+                    }
+                }
+                if (d.address != 0) setsAdd("lbjAddrs", d.address.toString())
+            }
+            val cell = "${floor(d.latitude).toInt()}_${floor(d.longitude).toInt()}"
+            if (!dry) setsAdd("lbjCells", cell)
+            cardTally(cs, "lbjCells", cell, at, dry)
+            if (!dry) {
+                railCatalog.match(d.routeName).forEach { line ->
+                    setsAdd("railLines", line.no)
+                    setsAdd("railGroups", line.group)
+                    when (line.group) {
+                        "trunk" -> setsAdd("railTrunk", line.no)
+                        "hsr" -> setsAdd("railHsr", line.no)
+                        else -> setsAdd("railLocal", line.no)
+                    }
+                }
+            }
+            cardTally(cs, "models", d.model, at, dry)
+            cardTally(cs, "lbjPrefixes", d.prefix, at, dry)
+            cardTally(cs, "lbjRegs", d.registration, at, dry)
+            if (d.routeName.isNotEmpty()) cardTally(cs, "routes", d.routeName, at, dry)
+            if (d.address != 0) cardTally(cs, "lbjAddrs", d.address.toString(), at, dry)
+            railCatalog.match(d.routeName).forEach { line ->
+                cardTally(cs, "railLines", line.no, at, dry)
+                when (line.group) {
+                    "trunk" -> cardTally(cs, "railTrunk", line.no, at, dry)
+                    "hsr" -> cardTally(cs, "railHsr", line.no, at, dry)
+                    else -> cardTally(cs, "railLocal", line.no, at, dry)
+                }
+            }
+        }
+        if (s != null && d != null && !cs.full) {
+            cs.full = true
+            if (!dry) add("lbj.full", 1.0)
+        }
+        if (snap.rssiMin <= -120 && !cs.weak) {
+            cs.weak = true
+            if (!dry) add("lbj.weakSignal", 1.0)
+        }
+        if (!dry) {
+            maxCounter("lbj.maxRssi", snap.rssiMax.toDouble())
+            minCounter("lbj.minRssi", snap.rssiMin.toDouble())
+            maxCounter("lbj.maxHits", snap.hits.toDouble())
+            val locoNo = if (d != null && d.registration.length == 8 &&
+                d.registration.all { it.isDigit() }
+            ) d.registration.substring(3).toIntOrNull() ?: 0 else 0
+            var kmDigits: String? = null
+            var kmValue: Double? = null
+            if (s != null) {
+                val raw = s.km.trim()
+                val v = raw.toDoubleOrNull()
+                val digits = raw.filter { it.isDigit() }
+                if (v != null && digits.length >= 3) {
+                    kmDigits = digits
+                    kmValue = v
+                }
+            }
+            checkSpecialValues(s?.trainNumber ?: 0, locoNo, kmDigits, kmValue)
+        }
+        val tt = if (d != null && d.prefix.isNotEmpty() && (s?.trainNumber ?: 0) > 0)
+            RailTrainType.trainType(d.prefix, s!!.trainNumber) else ""
+        applyTrainTypeCard(tt, cs, at, dry)
+        applyCardHits(cs, buildLbjCardFacts(snap), at, summary, dry)
+    }
+
+    /** One merged TDCS card: every CRC-good frame counts once per train. */
+    private fun applyTdcsCard(rec: RailRecord, dry: Boolean, summary: String) {
+        val key = "tdcs:${rec.id}"
+        val cs = cardStates.getOrPut(key) { CardState() }
+        val at = if (rec.firstTimeMs > 0L) rec.firstTimeMs else rec.timeMs
+        currentAt = at
+        if (rec.testFrame) {
+            if (!cs.test) {
+                cs.test = true
+                if (!dry) add("tdcs.test", 1.0)
+            }
+            applyCardHits(cs, buildTdcsCardFacts(rec), at, summary, dry)
+            return
+        }
+        if (!cs.counted) {
+            cs.counted = true
+            if (!dry) {
+                add("count.all", 1.0)
+                add("count.tdcs", 1.0)
+            }
+        }
+        stampCardTime(cs, at, "tdcsDays", dry)
+        if (tdcsCardFull(rec) && !cs.full) {
+            cs.full = true
+            if (!dry) add("tdcs.full", 1.0)
+        }
+        if (!dry) {
+            rec.speed.trim().toIntOrNull()?.let { maxCounter("tdcs.maxSpeed", it.toDouble()) }
+            maxCounter("tdcs.maxWeight", rec.weight.toDouble())
+            maxCounter("tdcs.maxCars", rec.cars.toDouble())
+            maxCounter("tdcs.maxLength", rec.length10 / 10.0)
+            maxCounter("tdcs.maxRssi", rec.rssi.toDouble())
+            minCounter("tdcs.minRssi", rec.rssi.toDouble())
+            maxCounter("tdcs.maxHits", rec.hits.toDouble())
+        }
+        if (rec.kmValid) {
+            if (rec.kmNeg && !cs.kmNeg) {
+                cs.kmNeg = true
+                if (!dry) add("tdcs.kmNeg", 1.0)
+            }
+            if (rec.kmInc) {
+                if (!cs.kmUp) {
+                    cs.kmUp = true
+                    if (!dry) add("tdcs.kmUp", 1.0)
+                }
+            } else if (!cs.kmDown) {
+                cs.kmDown = true
+                if (!dry) add("tdcs.kmDown", 1.0)
+            }
+            if (!rec.kmNeg && !dry) maxCounter("tdcs.maxKm", rec.kmAbs / 1000.0)
+        }
+        if (rec.trainClass.isNotEmpty()) {
+            if (!dry) setsAdd("tdcsClasses", rec.trainClass)
+            cardTally(cs, "tdcsClasses", rec.trainClass, at, dry)
+        }
+        val model = rec.locoType.substringBefore(" (").trim()
+        val known = model.isNotEmpty() && !HEX_FALLBACK.matches(model)
+        if (known) {
+            if (!dry) {
+                setsAdd("tdcsLocoTypes", rec.locoType)
+                setsAdd("models", model)
+            }
+            cardTally(cs, "tdcsLocoTypes", rec.locoType, at, dry)
+            cardTally(cs, "models", model, at, dry)
+            if (rec.locoNo > 0 && !dry &&
+                setsAdd("locoKeys", model.uppercase(Locale.ROOT) + "-" + rec.locoNo)
+            ) {
+                namedDirty = true
+                val hit = _catalog.value.namedLocos.firstOrNull { it.matches(model, rec.locoNo) }
+                if (hit != null) tally("namedLocos", hit.key)
+            }
+        }
+        if (rec.locoNo > 0) {
+            if (!dry) setsAdd("tdcsLocoNos", rec.locoNo.toString())
+            cardTally(cs, "tdcsLocoNos", rec.locoNo.toString(), at, dry)
+        }
+        if (rec.station > 0) {
+            val stKey = "${rec.station}/${rec.stationExt}"
+            if (!dry) setsAdd("tdcsStations", stKey)
+            cardTally(cs, "tdcsStations", stKey, at, dry)
+        }
+        if (rec.section > 0) {
+            if (!dry) setsAdd("tdcsSections", rec.section.toString())
+            cardTally(cs, "tdcsSections", rec.section.toString(), at, dry)
+        }
+        if (rec.routeCode > 0) {
+            if (!dry) setsAdd("tdcsRoutes", rec.routeCode.toString())
+            cardTally(cs, "tdcsRoutes", rec.routeCode.toString(), at, dry)
+        }
+        if (rec.driver.isNotEmpty() && rec.driver != "0" && rec.driver != "--") {
+            val dr = "${rec.driver}/${rec.driverExt}"
+            if (!dry) setsAdd("tdcsDrivers", dr)
+            cardTally(cs, "tdcsDrivers", dr, at, dry)
+        }
+        if (rec.sig != "--" && rec.sig != "未知") {
+            if (!dry) setsAdd("tdcsSigs", rec.sig)
+            cardTally(cs, "tdcsSigs", rec.sig, at, dry)
+        }
+        if (rec.sigType != "--" && rec.sigType != "未知") {
+            if (!dry) setsAdd("tdcsSigTypes", rec.sigType)
+            cardTally(cs, "tdcsSigTypes", rec.sigType, at, dry)
+        }
+        if (rec.crew != "--") {
+            if (!dry) setsAdd("tdcsCrews", rec.crew)
+            cardTally(cs, "tdcsCrews", rec.crew, at, dry)
+        }
+        if (rec.trainNumber > 0) {
+            if (!dry) {
+                setsAdd("tdcsTrainNums", rec.trainNumber.toString())
+                setsAdd("allTrains", rec.displayTrain)
+            }
+            cardTally(cs, "tdcsTrainNums", rec.trainNumber.toString(), at, dry)
+        }
+        if (!dry) {
+            var kmDigits: String? = null
+            var kmValue: Double? = null
+            if (rec.kmValid && !rec.kmNeg) {
+                kmDigits = (rec.kmAbs / 1000).toString() +
+                    String.format(Locale.US, "%03d", rec.kmAbs % 1000)
+                kmValue = rec.kmAbs / 1000.0
+            }
+            checkSpecialValues(rec.trainNumber, rec.locoNo, kmDigits, kmValue)
+        }
+        applyTrainTypeCard(rec.trainType, cs, at, dry)
+        applyCardHits(cs, buildTdcsCardFacts(rec), at, summary, dry)
+    }
+
+    private fun applyCardSnapshot(
+        rec: RailRecord,
+        lbjSnap: LbjCardSnap?,
+        dry: Boolean,
+        summary: String
+    ) {
+        when (rec.kind) {
+            RailRecord.Kind.LBJ -> if (lbjSnap != null) applyLbjCard(lbjSnap, dry, summary)
+            RailRecord.Kind.TDCS -> applyTdcsCard(rec, dry, summary)
         }
     }
 
@@ -905,25 +1276,46 @@ class AchievementEngine(
      * kmPalindrome) and into the combined specialNums set.
      */
     private fun checkSpecialNumbers(rec: RailRecord) {
+        val locoNo = when (rec.kind) {
+            RailRecord.Kind.LBJ -> regLocoNo(rec)
+            RailRecord.Kind.TDCS -> rec.locoNo
+        }
+        var kmDigits: String? = null
+        var kmValue: Double? = null
+        if (rec.kind == RailRecord.Kind.LBJ) {
+            val raw = rec.km.trim()
+            val v = raw.toDoubleOrNull()
+            val d = raw.filter { it.isDigit() }
+            if (v != null && d.length >= 3) {
+                kmDigits = d
+                kmValue = v
+            }
+        } else if (rec.kmValid && !rec.kmNeg) {
+            kmDigits = (rec.kmAbs / 1000).toString() +
+                String.format(Locale.US, "%03d", rec.kmAbs % 1000)
+            kmValue = rec.kmAbs / 1000.0
+        }
+        checkSpecialValues(rec.trainNumber, locoNo, kmDigits, kmValue)
+    }
+
+    /** 特殊数字：车次号、车号、公里标里的豹子 / 顺子 / 回文 / ABAB / AABB / 整百 / 整千。 */
+    private fun checkSpecialValues(
+        trainNo: Int,
+        locoNo: Int,
+        kmDigits0: String?,
+        kmValue0: Double?
+    ) {
         /* 车次号：LBJ 6 位车次数字 / TDCS 车次号，去掉前导零后判断。 */
-        if (rec.trainNumber > 0) {
-            val s = rec.trainNumber.toString()
+        if (trainNo > 0) {
+            val s = trainNo.toString()
             val key = "train:$s"
             if (isRepdigit(s)) addSpecial("trainRepdigit", key, s)
             if (isSequential(s)) addSpecial("trainSeq", key, s)
             if (isPalindrome(s)) addSpecial("trainPalindrome", key, s)
-            if (s.length >= 3 && rec.trainNumber % 100 == 0) addSpecial("trainRound", key, s)
-            if (s.length >= 4 && rec.trainNumber % 1000 == 0) addSpecial("trainRound1000", key, s)
+            if (s.length >= 3 && trainNo % 100 == 0) addSpecial("trainRound", key, s)
+            if (s.length >= 4 && trainNo % 1000 == 0) addSpecial("trainRound1000", key, s)
         }
         /* 车号：LBJ 8 位车号后 5 位 / TDCS 机车号。 */
-        val locoNo = when (rec.kind) {
-            RailRecord.Kind.LBJ -> {
-                val reg = rec.registration
-                if (reg.length == 8 && reg.all { it.isDigit() }) reg.substring(3).toIntOrNull() ?: 0
-                else 0
-            }
-            RailRecord.Kind.TDCS -> rec.locoNo
-        }
         if (locoNo > 0) {
             val s = locoNo.toString()
             val key = "loco:$s"
@@ -935,24 +1327,9 @@ class AchievementEngine(
             if (s.length >= 3 && locoNo % 100 == 0) addSpecial("locoRound", key, s)
             if (s.length >= 4 && locoNo % 1000 == 0) addSpecial("locoRound1000", key, s)
         }
-        /* 公里标：LBJ "1234.5" 取数字 "12345"；TDCS K123+045 取 "123045"。 */
-        var kmDigits: String? = null
-        var kmValue: Double? = null
-        if (rec.kind == RailRecord.Kind.LBJ) {
-            val raw = rec.km.trim()
-            val v = raw.toDoubleOrNull()
-            val d = raw.filter { it.isDigit() }
-            if (v != null && d.length >= 3) {
-                kmDigits = d
-                kmValue = v
-            }
-        } else if (rec.kmValid) {
-            kmDigits = (rec.kmAbs / 1000).toString() +
-                String.format(Locale.US, "%03d", rec.kmAbs % 1000)
-            kmValue = rec.kmAbs / 1000.0
-        }
-        val d = kmDigits
-        val v = kmValue
+        /* 公里标：LBJ "1234.5" 取数字 "12345"；TDCS K123+045 取 "123045"（负公里标不算）。 */
+        val d = kmDigits0
+        val v = kmValue0
         if (d != null && v != null) {
             val key = "km:$d"
             if (isRepdigit(d)) addSpecial("kmRepdigit", key, d)
@@ -1000,223 +1377,6 @@ class AchievementEngine(
 
     private fun isAabb(s: String): Boolean =
         s.length == 4 && s[0] == s[1] && s[2] == s[3] && s[0] != s[2]
-
-    private fun applyLbj(
-        rec: RailRecord,
-        inc: RailRecord?,
-        isNew: Boolean,
-        becameComplete: Boolean,
-        day: String
-    ) {
-        if (isNew) {
-            add("count.lbj", 1.0)
-            setsAdd("lbjDays", day)
-            when (rec.direction) {
-                "上行" -> {
-                    add("lbj.up", 1.0)
-                    setsAdd("lbjDirDays", "$day|up")
-                }
-                "下行" -> {
-                    add("lbj.down", 1.0)
-                    setsAdd("lbjDirDays", "$day|down")
-                }
-            }
-            if (rec.speed.trim().toIntOrNull() == 0) add("lbj.zeroSpeed", 1.0)
-        }
-        if (inc != null) {
-            if (inc.hasShort) add("lbj.short", 1.0)
-            if (inc.hasDetail) add("lbj.detail", 1.0)
-            if (inc.bcd.length >= 65) {
-                add("lbj.merged", 1.0)
-                if (!inc.bcd.contains('?')) add("lbj.cleanMerged", 1.0)
-            }
-            if (inc.quality == 1) add("lbj.lowq", 1.0)
-            if (inc.isRawOnly) add("lbj.raw", 1.0)
-            if (inc.hasDetail && !inc.hasShort && inc.sessTrainKey.isNotEmpty()) {
-                add("lbj.borrowed", 1.0)
-            }
-            if (inc.address != 0u && inc.address !in 1233999u..1234002u) add("lbj.unknownAddr", 1.0)
-            val rssi = inc.rssi.toDouble()
-            maxCounter("lbj.maxRssi", rssi)
-            minCounter("lbj.minRssi", rssi)
-            if (rssi <= -90.0 && inc.quality == 0 && inc.hasShort) add("lbj.weakSignal", 1.0)
-        } else {
-            /* History backfill: page-level counters are approximated from the
-             * merged card (rawPages do not carry their addresses any more). */
-            if (rec.isRawOnly) add("lbj.raw", 1.0)
-            if (rec.quality == 1) add("lbj.lowq", 1.0)
-            if (rec.hasDetail && !rec.hasShort && rec.sessTrainKey.isNotEmpty()) {
-                add("lbj.borrowed", 1.0)
-            }
-            if (rec.address != 0u && rec.address !in 1233999u..1234002u) add("lbj.unknownAddr", 1.0)
-            val rssi = rec.rssi.toDouble()
-            maxCounter("lbj.maxRssi", rssi)
-            minCounter("lbj.minRssi", rssi)
-            if (rec.rssi <= -90 && rec.quality == 0 && rec.hasShort) add("lbj.weakSignal", 1.0)
-        }
-        if (becameComplete) add("lbj.full", 1.0)
-        rec.speed.trim().toIntOrNull()?.let { maxCounter("lbj.maxSpeed", it.toDouble()) }
-        rec.km.trim().toDoubleOrNull()?.let { maxCounter("lbj.maxKm", it) }
-        maxCounter("lbj.maxHits", rec.hits.toDouble())
-        maxCounter("lbj.maxPages", rec.rawPages.size.toDouble())
-        if (rec.registration.isNotEmpty()) {
-            setsAdd("lbjRegs", rec.registration)
-            tally("lbjRegs", rec.registration)
-        }
-        if (rec.model.isNotEmpty() && rec.model != "--") {
-            setsAdd("lbjModels", rec.model)
-            addModel(rec.model)
-            val m = rec.model.uppercase(Locale.ROOT)
-            when {
-                m.startsWith("SS") -> setsAdd("lbjSeriesSS", rec.model)
-                m.startsWith("DF") -> setsAdd("lbjSeriesDF", rec.model)
-                m.startsWith("HX") -> setsAdd("lbjSeriesHX", rec.model)
-                m.startsWith("FX") || m.startsWith("CR") || m.startsWith("CJ") ->
-                    setsAdd("lbjSeriesFX", rec.model)
-            }
-            /* Registration = 3-digit model code + 5-digit loco number. */
-            val locoNo = regLocoNo(rec)
-            if (locoNo > 0) {
-                setsAdd("lbjLocoNos", locoNo.toString())
-                if (setsAdd("locoKeys", rec.model.uppercase(Locale.ROOT) + "-" + locoNo)) {
-                    namedDirty = true
-                    val hit = _catalog.value.namedLocos.firstOrNull { it.matches(rec.model, locoNo) }
-                    if (hit != null) tally("namedLocos", hit.key)
-                }
-            }
-        }
-        if (rec.routeName.isNotEmpty()) {
-            setsAdd("lbjRoutes", rec.routeName)
-            addRouteName(rec.routeName, currentAt, lbj = true)
-        }
-        if (rec.trainPrefix.isNotEmpty()) {
-            setsAdd("lbjPrefixes", rec.trainPrefix)
-            tally("lbjPrefixes", rec.trainPrefix)
-        }
-        if (rec.trainKey.isNotEmpty()) {
-            setsAdd("lbjTrains", rec.trainKey)
-            tally("lbjTrains", rec.trainKey)
-        }
-        if (rec.trainNumber > 0) {
-            setsAdd("lbjTrainNums", rec.trainNumber.toString())
-            setsAdd("allTrains", rec.displayTrain.removeSuffix("*"))
-        }
-        if (rec.address != 0u) {
-            setsAdd("lbjAddrs", rec.address.toString())
-            tally("lbjAddrs", rec.address.toString())
-        }
-        val lat = rec.latitude
-        val lon = rec.longitude
-        if (lat != null && lon != null) {
-            maxCounter("geo.latMax", lat)
-            minCounter("geo.latMin", lat)
-            maxCounter("geo.lonMax", lon)
-            minCounter("geo.lonMin", lon)
-            val cell = "${floor(lat).toInt()}_${floor(lon).toInt()}"
-            setsAdd("lbjCells", cell)
-            tally("lbjCells", cell)
-        }
-    }
-
-    private fun applyTdcs(
-        rec: RailRecord,
-        inc: RailRecord?,
-        isNew: Boolean,
-        becameComplete: Boolean,
-        day: String
-    ) {
-        add("tdcs.frames", 1.0)
-        val isTest = (inc ?: rec).testFrame
-        if (isTest) add("tdcs.test", 1.0)
-        /* A test frame carries no trustworthy train data: only count it. */
-        if (isTest) return
-        if (isNew) {
-            add("count.tdcs", 1.0)
-            setsAdd("tdcsDays", day)
-            when (rec.direction) {
-                "上行" -> {
-                    add("tdcs.up", 1.0)
-                    setsAdd("tdcsDirDays", "$day|up")
-                }
-                "下行" -> {
-                    add("tdcs.down", 1.0)
-                    setsAdd("tdcsDirDays", "$day|down")
-                }
-            }
-            if (rec.speed.trim().toIntOrNull() == 0) add("tdcs.zeroSpeed", 1.0)
-        }
-        if (becameComplete) add("tdcs.full", 1.0)
-        val rssi = (inc ?: rec).rssi.toDouble()
-        maxCounter("tdcs.maxRssi", rssi)
-        minCounter("tdcs.minRssi", rssi)
-        if (inc != null && inc.kmValid) {
-            if (inc.kmNeg) add("tdcs.kmNeg", 1.0)
-            if (inc.kmInc) add("tdcs.kmUp", 1.0) else add("tdcs.kmDown", 1.0)
-        }
-        rec.speed.trim().toIntOrNull()?.let { maxCounter("tdcs.maxSpeed", it.toDouble()) }
-        maxCounter("tdcs.maxWeight", rec.weight.toDouble())
-        maxCounter("tdcs.maxCars", rec.cars.toDouble())
-        maxCounter("tdcs.maxLength", rec.length10 / 10.0)
-        if (rec.kmValid) maxCounter("tdcs.maxKm", rec.kmAbs / 1000.0)
-        maxCounter("tdcs.maxHits", rec.hits.toDouble())
-        if (rec.trainClass.isNotEmpty()) {
-            setsAdd("tdcsClasses", rec.trainClass)
-            tally("tdcsClasses", rec.trainClass)
-        }
-        if (rec.locoType.isNotEmpty() && rec.locoType != "--") {
-            setsAdd("tdcsLocoTypes", rec.locoType)
-            tally("tdcsLocoTypes", rec.locoType)
-            val model = rec.locoType.substringBefore(" (").trim()
-            /* Unknown codes come through as a 2-char hex fallback ("8A (138)"):
-             * keep them out of the unified model collection. */
-            if (model.isNotEmpty() && model != "--" && !HEX_FALLBACK.matches(model)) {
-                addModel(model)
-            }
-            if (model.isNotEmpty() && model != "--" && rec.locoNo > 0) {
-                if (setsAdd("locoKeys", model.uppercase(Locale.ROOT) + "-" + rec.locoNo)) {
-                    namedDirty = true
-                    val hit = _catalog.value.namedLocos.firstOrNull { it.matches(model, rec.locoNo) }
-                    if (hit != null) tally("namedLocos", hit.key)
-                }
-            }
-        }
-        if (rec.locoNo > 0) {
-            setsAdd("tdcsLocoNos", rec.locoNo.toString())
-            tally("tdcsLocoNos", rec.locoNo.toString())
-        }
-        if (rec.station > 0) {
-            setsAdd("tdcsStations", rec.station.toString())
-            tally("tdcsStations", rec.station.toString())
-        }
-        if (rec.section > 0) {
-            setsAdd("tdcsSections", rec.section.toString())
-            tally("tdcsSections", rec.section.toString())
-        }
-        if (rec.routeCode > 0) {
-            setsAdd("tdcsRoutes", rec.routeCode.toString())
-            tally("tdcsRoutes", rec.routeCode.toString())
-        }
-        if (rec.driver.isNotEmpty() && rec.driver != "0" && rec.driver != "--") {
-            setsAdd("tdcsDrivers", rec.driver)
-            tally("tdcsDrivers", rec.driver)
-        }
-        if (rec.sig != "--" && rec.sig != "未知") {
-            setsAdd("tdcsSigs", rec.sig)
-            tally("tdcsSigs", rec.sig)
-        }
-        if (rec.sigType != "--" && rec.sigType != "未知") {
-            setsAdd("tdcsSigTypes", rec.sigType)
-            tally("tdcsSigTypes", rec.sigType)
-        }
-        if (rec.crew != "--") {
-            setsAdd("tdcsCrews", rec.crew)
-            tally("tdcsCrews", rec.crew)
-        }
-        if (rec.trainNumber > 0) {
-            setsAdd("tdcsTrainNums", rec.trainNumber.toString())
-            setsAdd("allTrains", rec.displayTrain)
-        }
-    }
 
     private fun add(name: String, delta: Double) {
         counters[name] = (counters[name] ?: 0.0) + delta
@@ -1475,6 +1635,7 @@ class AchievementEngine(
         val root = JSONObject()
         root.put("kind", "lbj-achievements")
         root.put("schema", 1)
+        root.put("model", 2)
         root.put("owner", owner)
         root.put("name", userName)
         root.put("updatedAt", updatedAt)
@@ -1559,6 +1720,12 @@ class AchievementEngine(
             val o = JSONObject(stateFile.readText())
             owner = o.optString("owner", "").ifEmpty { UUID.randomUUID().toString() }
             userName = o.optString("name", "")
+            /* One-time upgrade from per-page/per-frame stats: keep the profile,
+             * drop the counters and rebuild them from the merged cards. */
+            if (o.optInt("model", 0) != 2) {
+                backfilled = false
+                return
+            }
             backfilled = o.optBoolean("backfilled", false)
             updatedAt = o.optLong("updatedAt", 0L)
             timetableVersion = o.optString("timetableVersion", "")

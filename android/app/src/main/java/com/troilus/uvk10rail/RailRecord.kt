@@ -8,6 +8,44 @@ import java.util.Locale
  * railtnc web page's lbj.js / tdcs.js parsers.  The radio hands over raw
  * pages only; all field parsing and short/detail merging happens here.
  */
+/**
+ * Valid halves of a merged LBJ card (card-model stats: one card counts once,
+ * only a clean short half / a complete detail half are used).
+ */
+data class LbjShortHalf(
+    val trainKey: String,
+    val trainNumber: Int,
+    val speed: String,
+    val km: String,
+    val direction: String,
+    val address: Int,
+    val rssi: Int,
+    val timeMs: Long
+)
+
+data class LbjDetailHalf(
+    val model: String,
+    val registration: String,
+    val routeName: String,
+    val prefix: String,
+    val latitude: Double,
+    val longitude: Double,
+    val address: Int,
+    val rssi: Int,
+    val timeMs: Long
+)
+
+data class LbjCardSnap(
+    val id: String,
+    val timeMs: Long,
+    val short: LbjShortHalf?,
+    val detail: LbjDetailHalf?,
+    val hits: Int
+) {
+    val rssiMax: Int get() = maxOf(short?.rssi ?: -999, detail?.rssi ?: -999)
+    val rssiMin: Int get() = minOf(short?.rssi ?: 999, detail?.rssi ?: 999)
+}
+
 data class RailRecord(
     val id: String,
     val kind: Kind,
@@ -37,6 +75,15 @@ data class RailRecord(
     /** Receive time of each rawPages entry, same index.  Older files have no
      *  such list; normalizedRawTimes() then falls back to the card time. */
     var rawPageTimes: MutableList<Long> = mutableListOf(),
+    /** Address / RSSI / function bits of each rawPages entry, same index.  Old
+     *  saved cards have no such lists; lbjCard() then falls back to the merged
+     *  fields instead of trusting page data it cannot attribute. */
+    var rawPageAddrs: MutableList<Int> = mutableListOf(),
+    var rawPageRssis: MutableList<Int> = mutableListOf(),
+    var rawPageFuncs: MutableList<Int> = mutableListOf(),
+    /** First time this card was heard (TDCS cards keep being overwritten by
+     *  newer frames; the card-model time buckets use the first report). */
+    var firstTimeMs: Long = 0L,
     var hits: Int = 1,
     /** 0 = report-grade, 1 = low quality, 2 = raw-only (app-side gate). */
     var quality: Int = 0,
@@ -212,21 +259,46 @@ data class RailRecord(
             timeMs = other.timeMs
             rssi = other.rssi
         }
+        val otherFirst = if (other.firstTimeMs > 0L) other.firstTimeMs else other.timeMs
+        firstTimeMs = if (firstTimeMs > 0L && otherFirst > 0L) minOf(firstTimeMs, otherFirst)
+        else if (firstTimeMs > 0L) firstTimeMs else otherFirst
         hits += other.hits
         quality = maxOf(quality, other.quality)
         if (rawPageTimes.size != rawPages.size) {
             rawPageTimes = normalizedRawTimes().toMutableList()
         }
+        val metaOk = rawPageAddrs.size == rawPages.size &&
+            rawPageRssis.size == rawPages.size && rawPageFuncs.size == rawPages.size
+        val otherMetaOk = other.rawPageAddrs.size == other.rawPages.size &&
+            other.rawPageRssis.size == other.rawPages.size &&
+            other.rawPageFuncs.size == other.rawPages.size
+        if (!metaOk || !otherMetaOk) {
+            rawPageAddrs.clear(); rawPageRssis.clear(); rawPageFuncs.clear()
+        }
         for ((i, page) in other.rawPages.withIndex()) {
             if (!rawPages.contains(page)) {
                 rawPages.add(page)
                 rawPageTimes.add(other.rawPageTimes.getOrElse(i) { other.timeMs })
+                if (rawPageAddrs.isNotEmpty() || otherMetaOk) {
+                    rawPageAddrs.add(other.rawPageAddrs.getOrElse(i) { other.address.toInt() })
+                    rawPageRssis.add(other.rawPageRssis.getOrElse(i) { other.rssi })
+                    rawPageFuncs.add(other.rawPageFuncs.getOrElse(i) { other.funcBits })
+                }
             }
         }
         if (rawPages.size > 20) {
             val drop = rawPages.size - 20
             rawPages = rawPages.subList(drop, rawPages.size).toMutableList()
             rawPageTimes = rawPageTimes.subList(drop, rawPageTimes.size).toMutableList()
+            if (rawPageAddrs.size == rawPages.size + drop) {
+                rawPageAddrs = rawPageAddrs.subList(drop, rawPageAddrs.size).toMutableList()
+            }
+            if (rawPageRssis.size == rawPages.size + drop) {
+                rawPageRssis = rawPageRssis.subList(drop, rawPageRssis.size).toMutableList()
+            }
+            if (rawPageFuncs.size == rawPages.size + drop) {
+                rawPageFuncs = rawPageFuncs.subList(drop, rawPageFuncs.size).toMutableList()
+            }
         }
         if (sessTrainKey.isEmpty() && other.sessTrainKey.isNotEmpty()) {
             sessTrainKey = other.sessTrainKey
@@ -310,6 +382,64 @@ data class RailRecord(
         }
     }
 
+    /**
+     * Card-model snapshot: the latest valid short half and the latest valid
+     * detail half of this merged LBJ card.  Re-delivered pages and dirty
+     * filler pages never reach the stats; a page without per-page metadata
+     * (old saved card) falls back to the merged fields.
+     */
+    fun lbjCard(): LbjCardSnap? {
+        if (kind != Kind.LBJ) return null
+        var sh: LbjShortHalf? = null
+        var de: LbjDetailHalf? = null
+        var first = 0L
+        val metaOk = rawPages.isNotEmpty() &&
+            rawPageAddrs.size == rawPages.size &&
+            rawPageRssis.size == rawPages.size &&
+            rawPageFuncs.size == rawPages.size
+        if (metaOk) {
+            val times = normalizedRawTimes()
+            for (idx in rawPages.indices) {
+                val b = rawPages[idx]
+                val addr = rawPageAddrs[idx]
+                val rs = rawPageRssis[idx]
+                val fn = rawPageFuncs[idx]
+                val t = times.getOrElse(idx) { timeMs }
+                shortCellsOf(b, addr)?.let { cells ->
+                    sh = parseShortHalf(cells, fn, addr, rs, t)
+                    if (t > 0L && (first == 0L || t < first)) first = t
+                }
+                detailCellsOf(b, addr)?.let { cells ->
+                    de = parseDetailHalf(cells, addr, rs, t)
+                    if (t > 0L && (first == 0L || t < first)) first = t
+                }
+            }
+        } else {
+            val sp = speed.trim().toIntOrNull()
+            val kv = km.trim().toDoubleOrNull()
+            if (hasShort && trainKey.isNotEmpty() && sp != null && kv != null) {
+                sh = LbjShortHalf(
+                    trainKey, trainNumber, sp.toString(), km, direction,
+                    address.toInt(), rssi, timeMs
+                )
+                first = timeMs
+            }
+            val lat = latitude
+            val lon = longitude
+            val regOk = registration.length == 8 && registration.all { it.isDigit() }
+            if (hasDetail && regOk && model.isNotEmpty() && model != "--" &&
+                routeName.isNotEmpty() && lat != null && lon != null) {
+                de = LbjDetailHalf(
+                    model, registration, routeName, trainPrefix, lat, lon,
+                    address.toInt(), rssi, timeMs
+                )
+                if (first == 0L || timeMs < first) first = timeMs
+            }
+        }
+        if (sh == null && de == null) return null
+        return LbjCardSnap(id, if (first > 0L) first else timeMs, sh, de, hits)
+    }
+
     companion object {
         private const val DET_NIB = 50
         private const val DET_MERGED = 65
@@ -359,6 +489,74 @@ data class RailRecord(
 
         private fun isLbj(a: UInt) = (a - 1233999u) <= 3u
         private fun direction(f: Int) = if (f == 3) "上行" else if (f == 1) "下行" else "--"
+
+        private fun cellsDigitsOrSpace(s: CharSequence): Boolean {
+            var digits = 0
+            for (c in s) {
+                if (c in '0'..'9') digits++
+                else if (c != ' ') return false
+            }
+            return digits > 0
+        }
+
+        /** Valid short half: report address 1233999/1234000 or a 65-char
+         *  merged page, no '?', and train/speed/km cells are digits/spaces. */
+        private fun shortCellsOf(b: String, addr: Int): List<Char>? {
+            if (b.length < 15) return null
+            if (!(addr == 1233999 || addr == 1234000 || b.length >= 65)) return null
+            val sh = b.substring(0, 15)
+            if (sh.contains('?')) return null
+            if (!cellsDigitsOrSpace(sh.substring(0, 6)) ||
+                !cellsDigitsOrSpace(sh.substring(6, 9)) ||
+                !cellsDigitsOrSpace(sh.substring(10, 15))) return null
+            return sh.toList()
+        }
+
+        /** Valid detail half: report address 1234001/1234002 or a 65-char
+         *  merged page, no '?', 8-digit registration with a known model,
+         *  a route name and valid lat/lon. */
+        private fun detailCellsOf(b: String, addr: Int): List<Char>? {
+            if (!(addr == 1234001 || addr == 1234002 || b.length >= 65)) return null
+            val d = if (b.length >= 65) b.substring(b.length - DET_NIB) else b
+            if (d.length < 47) return null
+            if (d.contains('?')) return null
+            val reg = d.substring(4, 12)
+            if (!reg.all { it.isDigit() }) return null
+            val mc = reg.substring(0, 3).toIntOrNull() ?: return null
+            if (!MODELS.containsKey(mc)) return null
+            val chars = d.toList()
+            if (decodeRoute(chars).isEmpty()) return null
+            if (dmsToDeg(chars.subList(30, 39), 3, 'E') == null) return null
+            if (dmsToDeg(chars.subList(39, 47), 2, 'N') == null) return null
+            return chars
+        }
+
+        private fun parseShortHalf(
+            cells: List<Char>, func: Int, addr: Int, rssi: Int, timeMs: Long
+        ): LbjShortHalf {
+            val digits = cells.subList(0, 6).filter { it in '0'..'9' }.joinToString("")
+            val speed = cells.subList(6, 9).filter { it in '0'..'9' }.joinToString("")
+                .toIntOrNull() ?: 0
+            val k = cells.subList(10, 15)
+            val km = k.take(4).joinToString("") + "." + k[4]
+            return LbjShortHalf(
+                digits, digits.toIntOrNull() ?: 0, speed.toString(), km,
+                direction(func), addr, rssi, timeMs
+            )
+        }
+
+        private fun parseDetailHalf(
+            cells: List<Char>, addr: Int, rssi: Int, timeMs: Long
+        ): LbjDetailHalf {
+            val reg = cells.subList(4, 12).joinToString("")
+            val mc = reg.substring(0, 3).toIntOrNull() ?: 0
+            return LbjDetailHalf(
+                MODELS[mc] ?: "", reg, decodeRoute(cells), decodePref(cells),
+                dmsToDeg(cells.subList(39, 47), 2, 'N') ?: 0.0,
+                dmsToDeg(cells.subList(30, 39), 3, 'E') ?: 0.0,
+                addr, rssi, timeMs
+            )
+        }
 
         private fun digv(s: List<Char>, n: Int): Int {
             var v = 0
@@ -469,6 +667,10 @@ data class RailRecord(
             r.lastDetailTime = if (hasDetail) nowMs else null
             r.rawPages.add(raw.bcd)
             r.rawPageTimes.add(nowMs)
+            r.rawPageAddrs.add(addr.toInt())
+            r.rawPageRssis.add(rssi)
+            r.rawPageFuncs.add(raw.functionBits)
+            r.firstTimeMs = nowMs
 
             // App-side mirror of the firmware report gate: low quality when
             // more than half the cells are '?', raw-only if neither half is
@@ -590,6 +792,7 @@ data class RailRecord(
                 "----"
             }
             r.rawFrame = raw.frame.copyOf()
+            r.firstTimeMs = nowMs
             r.rebuildTrainNo()
             return r
         }

@@ -444,6 +444,16 @@ class RailRepository(private val context: Context) {
                 val pageTimes = JSONArray()
                 for (t in r.normalizedRawTimes()) pageTimes.put(t)
                 o.put("rawPageTimes", pageTimes)
+                val pageAddrs = JSONArray()
+                for (a in r.rawPageAddrs) pageAddrs.put(a)
+                o.put("rawPageAddrs", pageAddrs)
+                val pageRssis = JSONArray()
+                for (v in r.rawPageRssis) pageRssis.put(v)
+                o.put("rawPageRssis", pageRssis)
+                val pageFuncs = JSONArray()
+                for (v in r.rawPageFuncs) pageFuncs.put(v)
+                o.put("rawPageFuncs", pageFuncs)
+                o.put("firstTimeMs", r.firstTimeMs)
                 o.put("hits", r.hits)
                 o.put("quality", r.quality)
                 o.put("favorite", r.favorite)
@@ -498,6 +508,18 @@ class RailRepository(private val context: Context) {
                 o.optJSONArray("rawPageTimes")?.let { ja ->
                     for (k in 0 until ja.length()) pageTimes.add(ja.optLong(k))
                 }
+                val pageAddrs = mutableListOf<Int>()
+                o.optJSONArray("rawPageAddrs")?.let { ja ->
+                    for (k in 0 until ja.length()) pageAddrs.add(ja.optInt(k))
+                }
+                val pageRssis = mutableListOf<Int>()
+                o.optJSONArray("rawPageRssis")?.let { ja ->
+                    for (k in 0 until ja.length()) pageRssis.add(ja.optInt(k))
+                }
+                val pageFuncs = mutableListOf<Int>()
+                o.optJSONArray("rawPageFuncs")?.let { ja ->
+                    for (k in 0 until ja.length()) pageFuncs.add(ja.optInt(k))
+                }
                 val r = RailRecord(
                     id = o.optString("id"), kind = kind,
                     seq = o.optInt("seq", 0),
@@ -519,6 +541,10 @@ class RailRepository(private val context: Context) {
                     lastDetailTime = if (o.has("lastDetailTime")) o.getLong("lastDetailTime") else null,
                     rawPages = pages,
                     rawPageTimes = pageTimes,
+                    rawPageAddrs = pageAddrs,
+                    rawPageRssis = pageRssis,
+                    rawPageFuncs = pageFuncs,
+                    firstTimeMs = o.optLong("firstTimeMs", 0L),
                     hits = o.optInt("hits", 1),
                     quality = o.optInt("quality", 0),
                     favorite = o.optBoolean("favorite", false),
