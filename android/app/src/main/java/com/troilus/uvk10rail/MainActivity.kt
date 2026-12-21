@@ -3513,7 +3513,7 @@ private fun SettingsSub(
                 }
             }
         }
-        item { SectionTitle("成就与用户") }
+        item { SectionTitle("成就数据") }
         item {
             Card(
                 shape = RoundedCornerShape(12.dp),
