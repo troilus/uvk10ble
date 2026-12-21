@@ -304,7 +304,10 @@ class RailRepository(private val context: Context) {
             rec.rawPages.any { p -> old.rawPages.none { it == p } }
         val updated = old.copy(
             rawPages = old.rawPages.toMutableList(),
-            rawPageTimes = old.rawPageTimes.toMutableList()
+            rawPageTimes = old.rawPageTimes.toMutableList(),
+            rawPageAddrs = old.rawPageAddrs.toMutableList(),
+            rawPageRssis = old.rawPageRssis.toMutableList(),
+            rawPageFuncs = old.rawPageFuncs.toMutableList()
         )
         list[idx] = updated
         updated.merge(rec)
