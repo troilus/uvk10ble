@@ -41,6 +41,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -54,11 +55,14 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -123,14 +127,23 @@ fun AchievementScreen(engine: AchievementEngine) {
     var category by rememberSaveable { mutableStateOf("all") }
     var selectedId by rememberSaveable { mutableStateOf("") }
     var showCollection by rememberSaveable { mutableStateOf(false) }
-    var pendingImport by remember { mutableStateOf<String?>(null) }
+    var statusFilter by rememberSaveable { mutableStateOf("all") }
+    var showNameDialog by remember { mutableStateOf(false) }
+    var nameDraft by remember(profile.name) { mutableStateOf(profile.name) }
     var message by remember { mutableStateOf("") }
     var refreshing by remember { mutableStateOf(false) }
 
     val categories = remember(catalog) { catalog.categories.sortedBy { it.order } }
-    val defs = remember(catalog, category) {
-        if (category == "all") catalog.achievements
-        else catalog.achievements.filter { it.category == category }
+    val defs = remember(catalog, category, statusFilter, state.unlocks) {
+        catalog.achievements.filter { a ->
+            if (category != "all" && a.category != category) return@filter false
+            val unlocked = state.unlocks.containsKey(a.id)
+            when (statusFilter) {
+                "unlocked" -> unlocked
+                "locked" -> !unlocked
+                else -> true
+            }
+        }
     }
     val unlockedCount = remember(state.unlocks, catalog) {
         catalog.achievements.count { state.unlocks.containsKey(it.id) }
@@ -144,30 +157,6 @@ fun AchievementScreen(engine: AchievementEngine) {
     LaunchedEffect(Unit) {
         val msg = engine.refreshCatalog(force = false)
         if (msg.isNotEmpty()) message = msg
-    }
-
-    val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json")
-    ) { uri ->
-        if (uri != null) {
-            val ok = runCatching {
-                context.contentResolver.openOutputStream(uri)?.use {
-                    it.write(engine.exportJson().toByteArray(Charsets.UTF_8))
-                }
-            }.isSuccess
-            message = if (ok) "已导出成就数据" else "导出失败"
-        }
-    }
-    val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            val text = runCatching {
-                context.contentResolver.openInputStream(uri)
-                    ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-            }.getOrNull()
-            if (text.isNullOrBlank()) message = "读取文件失败" else pendingImport = text
-        }
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -189,6 +178,10 @@ fun AchievementScreen(engine: AchievementEngine) {
                     updated = catalog.updated,
                     userName = profile.name,
                     refreshing = refreshing,
+                    onNameClick = {
+                        nameDraft = profile.name
+                        showNameDialog = true
+                    },
                     message = message,
                     onRefresh = {
                         if (!refreshing) {
@@ -214,7 +207,7 @@ fun AchievementScreen(engine: AchievementEngine) {
                     OutlinedButton(
                         onClick = {
                             AchievementShare.shareSummary(
-                                context, catalog, state, unlockedCount, totalPoints,
+                                context, catalog, state, engine, unlockedCount, totalPoints,
                                 profile.name
                             )
                         },
@@ -229,55 +222,9 @@ fun AchievementScreen(engine: AchievementEngine) {
             }
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            val stamp = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
-                            exportLauncher.launch("lbj-achievements-$stamp.json")
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Filled.Download, null, Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("导出", fontSize = 12.sp, maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = { importLauncher.launch(arrayOf("*/*")) },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Filled.Upload, null, Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("导入", fontSize = 12.sp, maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val clip = cm.primaryClip?.getItemAt(0)
-                                ?.coerceToText(context)?.toString()?.trim().orEmpty()
-                            if (clip.startsWith(AchievementEngine.SHARE_PREFIX) ||
-                                clip.startsWith("{")
-                            ) {
-                                pendingImport = clip
-                            } else {
-                                message = "剪贴板里没有成就分享码或 JSON"
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Filled.ContentCopy, null, Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("剪贴板", fontSize = 12.sp, maxLines = 1)
-                    }
-                }
-            }
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                FlowRow(
-                    Modifier.fillMaxWidth(),
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     FilterChip(
@@ -285,17 +232,50 @@ fun AchievementScreen(engine: AchievementEngine) {
                         onClick = { category = "all" },
                         label = {
                             Text(
-                                "全部 ${catalog.achievements.size}",
+                                "全部 $unlockedCount/${catalog.achievements.size}",
                                 fontSize = 12.sp
                             )
                         }
                     )
                     for (c in categories) {
-                        val n = catalog.achievements.count { it.category == c.id }
+                        val items = catalog.achievements.filter { it.category == c.id }
+                        val done = items.count { state.unlocks.containsKey(it.id) }
                         FilterChip(
                             selected = category == c.id,
                             onClick = { category = c.id },
-                            label = { Text("${c.name} $n", fontSize = 12.sp) }
+                            label = { Text("${c.name} $done/${items.size}", fontSize = 12.sp) }
+                        )
+                    }
+                }
+            }
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                var showStatusMenu by remember { mutableStateOf(false) }
+                val lockedCount = catalog.achievements.size - unlockedCount
+                val label = when (statusFilter) {
+                    "unlocked" -> "仅已解锁（$unlockedCount）"
+                    "locked" -> "仅未解锁（$lockedCount）"
+                    else -> "全部状态（${catalog.achievements.size}）"
+                }
+                Box {
+                    OutlinedButton(
+                        onClick = { showStatusMenu = true },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) { Text("筛选：$label", fontSize = 12.sp) }
+                    DropdownMenu(
+                        expanded = showStatusMenu,
+                        onDismissRequest = { showStatusMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("全部状态（${catalog.achievements.size}）") },
+                            onClick = { statusFilter = "all"; showStatusMenu = false }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("仅未解锁（$lockedCount）") },
+                            onClick = { statusFilter = "locked"; showStatusMenu = false }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("仅已解锁（$unlockedCount）") },
+                            onClick = { statusFilter = "unlocked"; showStatusMenu = false }
                         )
                     }
                 }
@@ -331,7 +311,8 @@ fun AchievementScreen(engine: AchievementEngine) {
             onShare = {
                 AchievementShare.shareAchievement(
                     context, selected, unlockedAt, engine.hitCount(selected.id),
-                    unlockedCount, catalog.achievements.size, profile.name
+                    unlockedCount, catalog.achievements.size, profile.name,
+                    engine.witnessesOf(selected.id)
                 )
             },
             onDismiss = { selectedId = "" }
@@ -345,32 +326,26 @@ fun AchievementScreen(engine: AchievementEngine) {
         )
     }
 
-    val pending = pendingImport
-    if (pending != null) {
+    if (showNameDialog) {
         AlertDialog(
-            onDismissRequest = { pendingImport = null },
-            title = { Text("导入成就数据") },
+            onDismissRequest = { showNameDialog = false },
+            title = { Text("设置用户名") },
             text = {
-                Text(
-                    "合并：保留本机进度，解锁记录取并集、统计取较大值。\n" +
-                        "覆盖：用导入的数据替换本机成就记录。",
-                    fontSize = 13.sp
+                OutlinedTextField(
+                    value = nameDraft,
+                    onValueChange = { if (it.length <= 20) nameDraft = it },
+                    singleLine = true,
+                    label = { Text("用户名（最多 20 字）") }
                 )
             },
             confirmButton = {
-                Row {
-                    TextButton(onClick = {
-                        message = engine.importState(pending, merge = true)
-                        pendingImport = null
-                    }) { Text("合并") }
-                    TextButton(onClick = {
-                        message = engine.importState(pending, merge = false)
-                        pendingImport = null
-                    }) { Text("覆盖") }
-                }
+                TextButton(onClick = {
+                    engine.setUserName(nameDraft)
+                    showNameDialog = false
+                }) { Text("保存") }
             },
             dismissButton = {
-                TextButton(onClick = { pendingImport = null }) { Text("取消") }
+                TextButton(onClick = { showNameDialog = false }) { Text("取消") }
             }
         )
     }
@@ -387,6 +362,7 @@ private fun SummaryCard(
     updated: String,
     userName: String,
     refreshing: Boolean,
+    onNameClick: () -> Unit,
     message: String,
     onRefresh: () -> Unit
 ) {
@@ -400,7 +376,8 @@ private fun SummaryCard(
                 "用户：${userName.ifEmpty { "未设置用户名" }}",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = Color(0xFF1565C0)
+                color = Color(0xFF1565C0),
+                modifier = Modifier.clickable(onClick = onNameClick)
             )
             Spacer(Modifier.height(6.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -877,6 +854,22 @@ object AchievementShare {
         context.startActivity(chooser)
     }
 
+    /** Prefer one LBJ + one TDCS witness, then the most recent others; max 3. */
+    private fun relatedWitnesses(list: List<Witness>): List<Witness> {
+        if (list.isEmpty()) return emptyList()
+        val recent = list.takeLast(8)
+        val out = ArrayList<Witness>(3)
+        val lbj = recent.lastOrNull { it.text.startsWith("LBJ") }
+        val tdcs = recent.lastOrNull { it.text.startsWith("TDCS") }
+        if (lbj != null) out.add(lbj)
+        if (tdcs != null && tdcs != lbj) out.add(tdcs)
+        for (w in recent.asReversed()) {
+            if (out.size >= 3) break
+            if (!out.contains(w)) out.add(w)
+        }
+        return out
+    }
+
     fun shareAchievement(
         context: Context,
         def: AchievementDef,
@@ -884,10 +877,12 @@ object AchievementShare {
         hits: Int,
         unlocked: Int,
         total: Int,
-        userName: String
+        userName: String,
+        witnesses: List<Witness>
     ) {
+        val related = relatedWitnesses(witnesses)
+        val h = if (related.isEmpty()) 1440 else 1620
         val w = 1080
-        val h = 1440
         val unlocked = unlockedAt != null
         val (top, bottom) = colors(if (unlocked) def.rarity else "common")
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -911,10 +906,25 @@ object AchievementShare {
         )
         drawWrapped(c, def.desc, textPaint(44f), w / 2f, 850f, 880, 4)
 
+        /* related cards (LBJ / TDCS) */
+        if (related.isNotEmpty()) {
+            c.drawText("相关卡片", w / 2f, 990f, textPaint(34f, color = 0xCCFFFFFF.toInt()))
+            var ry = 1040f
+            for (r in related) {
+                drawWrapped(
+                    c,
+                    fmtTimeShort(r.at) + "  " + r.text,
+                    textPaint(30f, color = 0xE6FFFFFF.toInt()),
+                    w / 2f, ry, 900, 2
+                )
+                ry += 86f
+            }
+        }
+
         /* bottom panel */
-        val panelTop = 1120f
+        val panelTop = h - 320f
         val panel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x26FFFFFF }
-        c.drawRoundRect(RectF(80f, panelTop, w - 80f, 1350f), 36f, 36f, panel)
+        c.drawRoundRect(RectF(80f, panelTop, w - 80f, h - 90f), 36f, 36f, panel)
         if (unlocked) {
             c.drawText(
                 "已解锁 · " + fmtTime(unlockedAt!!),
@@ -940,17 +950,20 @@ object AchievementShare {
             textPaint(30f, color = 0xCCFFFFFF.toInt())
         )
         val who = if (userName.isNotEmpty()) userName else "未设置用户名"
-        c.drawText(who, w / 2f, 1384f, textPaint(30f, color = 0xD9FFFFFF.toInt()))
+        c.drawText(who, w / 2f, h - 56f, textPaint(30f, color = 0xD9FFFFFF.toInt()))
         c.drawText(
             "lbj.xanyi.eu.org/achievements",
-            w / 2f, 1418f,
+            w / 2f, h - 22f,
             textPaint(26f, color = 0xB3FFFFFF.toInt())
         )
 
-        val text = if (unlocked) {
+        var text = if (unlocked) {
             "我在 LBJ固件伴侣 解锁了成就「${def.name}」：${def.desc}"
         } else {
             "LBJ固件伴侣 成就「${def.name}」：${def.desc}"
+        }
+        if (related.isNotEmpty()) {
+            text += "\n相关卡片：" + related.joinToString("；") { it.text }
         }
         saveAndShare(context, bmp, "achievement_${def.id}.png", text)
     }
@@ -959,54 +972,76 @@ object AchievementShare {
         context: Context,
         catalog: AchievementCatalog,
         state: AchievementState,
+        engine: AchievementEngine,
         unlocked: Int,
         points: Int,
         userName: String
     ) {
         val w = 1080
-        val h = 1440
+        val h = 2000
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), bgPaint(w, h, 0xFF0D47A1.toInt(), 0xFF42A5F5.toInt()))
         val deco = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x14FFFFFF }
         c.drawCircle(920f, 180f, 260f, deco)
-        c.drawCircle(120f, 1240f, 300f, deco)
+        c.drawCircle(120f, 1840f, 300f, deco)
 
         c.drawText("LBJ固件伴侣 · 成就总览", w / 2f, 130f, textPaint(44f, color = 0xE6FFFFFF.toInt()))
-        c.drawText("🏆", w / 2f, 360f, textPaint(170f))
-        c.drawText("$unlocked / ${catalog.achievements.size}", w / 2f, 520f, textPaint(110f, bold = true))
-        c.drawText("已解锁成就 · $points 点", w / 2f, 590f, textPaint(40f, color = 0xE6FFFFFF.toInt()))
+        c.drawText("🏆", w / 2f, 340f, textPaint(150f))
+        c.drawText("$unlocked / ${catalog.achievements.size}", w / 2f, 500f, textPaint(100f, bold = true))
+        c.drawText("已解锁成就 · $points 点", w / 2f, 565f, textPaint(38f, color = 0xE6FFFFFF.toInt()))
         val who = if (userName.isNotEmpty()) userName else "未设置用户名"
-        c.drawText(who, w / 2f, 640f, textPaint(32f, color = 0xD9FFFFFF.toInt()))
+        c.drawText(who, w / 2f, 615f, textPaint(32f, color = 0xD9FFFFFF.toInt()))
 
         val p = if (catalog.achievements.isEmpty()) 0f
         else unlocked.toFloat() / catalog.achievements.size
         val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x33FFFFFF }
         val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = GColor.WHITE }
-        c.drawRoundRect(RectF(140f, 690f, w - 140f, 722f), 16f, 16f, track)
-        c.drawRoundRect(RectF(140f, 690f, 140f + (w - 280f) * p, 722f), 16f, 16f, fill)
+        c.drawRoundRect(RectF(140f, 660f, w - 140f, 692f), 16f, 16f, track)
+        c.drawRoundRect(RectF(140f, 660f, 140f + (w - 280f) * p, 692f), 16f, 16f, fill)
+
+        /* collection details: models / routes / train types / bureaus */
+        val sections = listOf(
+            "车型" to engine.tallyList("models"),
+            "线路" to engine.tallyList("routes"),
+            "车次类型" to engine.tallyList("trainTypes"),
+            "担当局段" to engine.tallyList("bureaus")
+        )
+        var y = 760f
+        for ((title, list) in sections) {
+            c.drawText("$title（${list.size}）", w / 2f, y, textPaint(34f, bold = true))
+            y += 48f
+            val names = if (list.isEmpty()) "还没有收集到"
+            else list.take(10).joinToString("、") { it.first } +
+                (if (list.size > 10) " 等${list.size}项" else "")
+            drawWrapped(
+                c, names, textPaint(28f, color = 0xE6FFFFFF.toInt()),
+                w / 2f, y, 920, 2
+            )
+            y += 100f
+        }
 
         /* latest unlocked achievements */
         val recent = catalog.achievements
             .filter { state.unlocks.containsKey(it.id) }
             .sortedByDescending { state.unlocks[it.id] ?: 0L }
-            .take(6)
-        var y = 810f
+            .take(4)
+        y += 20f
         if (recent.isEmpty()) {
-            c.drawText("还没有解锁成就，快去守听吧！", w / 2f, y, textPaint(40f, color = 0xE6FFFFFF.toInt()))
+            c.drawText("还没有解锁成就，快去守听吧！", w / 2f, y, textPaint(36f, color = 0xE6FFFFFF.toInt()))
         } else {
-            c.drawText("最近解锁", w / 2f, y, textPaint(34f, color = 0xCCFFFFFF.toInt()))
-            y += 80f
+            c.drawText("最近解锁", w / 2f, y, textPaint(32f, color = 0xCCFFFFFF.toInt()))
+            y += 66f
             for (d in recent) {
                 c.drawText(
                     "${d.icon}  ${d.name}  ·  ${d.rarityLabel}",
                     w / 2f, y,
-                    textPaint(42f, bold = true)
+                    textPaint(36f, bold = true)
                 )
-                y += 72f
+                y += 62f
             }
         }
-        c.drawText("lbj.xanyi.eu.org/achievements", w / 2f, 1402f, textPaint(28f, color = 0xB3FFFFFF.toInt()))
+        c.drawText("lbj.xanyi.eu.org/achievements", w / 2f, h - 32f, textPaint(26f, color = 0xB3FFFFFF.toInt()))
 
         val text = "我在 LBJ固件伴侣 已解锁 $unlocked / ${catalog.achievements.size} 个成就（$points 点）"
         saveAndShare(context, bmp, "achievement_summary.png", text)

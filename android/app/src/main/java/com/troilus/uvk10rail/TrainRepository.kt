@@ -137,6 +137,7 @@ data class TrainDataStatus(
     val trainCount: Int = 0,
     val updating: Boolean = false,
     val progress: String = "",
+    val progressPercent: Float? = null,
     val error: String? = null
 )
 
@@ -910,7 +911,7 @@ class TrainRepository(context: Context) {
     suspend fun update() {
         if (!updating.compareAndSet(false, true)) return
         _status.value = _status.value.copy(
-            updating = true, progress = "准备更新…", error = null
+            updating = true, progress = "准备更新…", progressPercent = 0f, error = null
         )
         try {
             withContext(Dispatchers.IO) { doUpdate() }
@@ -918,6 +919,7 @@ class TrainRepository(context: Context) {
             _status.value = _status.value.copy(
                 updating = false,
                 progress = "",
+                progressPercent = null,
                 error = "更新失败：${e.message ?: "网络或数据错误"}"
             )
         } finally {
@@ -925,21 +927,25 @@ class TrainRepository(context: Context) {
         }
     }
 
-    private fun setProgress(text: String) {
-        _status.value = _status.value.copy(progress = text)
+    private fun setProgress(text: String, percent: Float? = null) {
+        _status.value = _status.value.copy(progress = text, progressPercent = percent)
     }
 
     private fun doUpdate() {
         val routesFile = File(appContext.cacheDir, "routes.js")
         val metaFile = File(appContext.cacheDir, "meta.js")
         try {
-            setProgress("下载车次时刻表…")
-            downloadGz(ROUTES_URL, routesFile)
-            setProgress("下载车型/担当数据…")
-            downloadGz(META_URL, metaFile)
-            setProgress("解析数据…")
+            setProgress("下载车次时刻表…", 0f)
+            downloadGz(ROUTES_URL, routesFile) { p ->
+                setProgress("下载车次时刻表 ${(p * 100).toInt()}%", p * 0.45f)
+            }
+            setProgress("下载车型/担当数据…", 0.45f)
+            downloadGz(META_URL, metaFile) { p ->
+                setProgress("下载车型/担当数据 ${(p * 100).toInt()}%", 0.45f + p * 0.10f)
+            }
+            setProgress("解析数据…", 0.58f)
             val metaInfo = parseMeta(metaFile)
-            setProgress("写入车次数据…")
+            setProgress("写入车次数据…", 0.65f)
             val now = System.currentTimeMillis()
             val dbw = db.writableDatabase
             var routesInfo: RoutesParsed? = null
@@ -977,7 +983,7 @@ class TrainRepository(context: Context) {
                 putMeta(dbw, "count", ri.count.toString())
                 putMeta(dbw, "stations", ri.stationsJson)
                 putMeta(dbw, "lines", ri.linesJson)
-                setProgress("建立车站/线路索引…")
+                setProgress("建立车站/线路索引…", 0.90f)
                 buildIndexes(
                     dbw,
                     parseStringList(ri.stationsJson),
@@ -1017,7 +1023,30 @@ class TrainRepository(context: Context) {
         db.insertWithOnConflict("meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    private fun downloadGz(url: String, dest: File) {
+    private class CountingInputStream(
+        input: java.io.InputStream,
+        private val total: Long,
+        private val onProgress: (Float) -> Unit
+    ) : java.io.FilterInputStream(input) {
+        private var readBytes = 0L
+        private fun report(n: Int) {
+            if (n <= 0 || total <= 0) return
+            readBytes += n
+            onProgress((readBytes.toFloat() / total).coerceIn(0f, 1f))
+        }
+        override fun read(): Int {
+            val b = super.read()
+            if (b >= 0) report(1)
+            return b
+        }
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            report(n)
+            return n
+        }
+    }
+
+    private fun downloadGz(url: String, dest: File, onProgress: (Float) -> Unit = {}) {
         var conn: HttpURLConnection? = null
         try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -1028,7 +1057,8 @@ class TrainRepository(context: Context) {
             }
             val code = conn.responseCode
             if (code !in 200..299) throw IllegalStateException("HTTP $code")
-            GZIPInputStream(conn.inputStream).use { input ->
+            val total = conn.contentLengthLong
+            GZIPInputStream(CountingInputStream(conn.inputStream, total, onProgress)).use { input ->
                 FileOutputStream(dest).use { out ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {

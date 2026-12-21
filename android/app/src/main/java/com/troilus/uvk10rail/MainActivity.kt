@@ -19,6 +19,7 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -85,6 +86,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
@@ -1463,6 +1465,7 @@ private fun RailScreen(
                     onTestNotify = { notifier.test() },
                     trainStatus = trainStatus,
                     onUpdateTrainData = { scope.launch { trainRepo.update() } },
+                    achievements = achievements,
                     onLabelSize = onLabelSize,
                     onTextScale = onTextScale,
                     onCheckUpdate = onCheckUpdate,
@@ -2888,6 +2891,7 @@ private fun SettingsSub(
     onTestNotify: () -> Unit,
     trainStatus: TrainDataStatus,
     onUpdateTrainData: () -> Unit,
+    achievements: AchievementEngine,
     onLabelSize: (Float) -> Unit,
     onTextScale: (Float) -> Unit,
     onCheckUpdate: () -> Unit,
@@ -2899,9 +2903,35 @@ private fun SettingsSub(
     onRegenerateId: () -> Unit
 ) {
     var confirmClear by remember { mutableStateOf(false) }
-    var confirmRegen by remember { mutableStateOf(false) }
-    var nameDraft by remember(userName) { mutableStateOf(userName) }
+    var pendingAchvImport by remember { mutableStateOf<String?>(null) }
     val ctx = LocalContext.current
+    val achvExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            val ok = runCatching {
+                ctx.contentResolver.openOutputStream(uri)?.use {
+                    it.write(achievements.exportJson().toByteArray(Charsets.UTF_8))
+                }
+            }.isSuccess
+            Toast.makeText(ctx, if (ok) "已导出成就数据" else "导出失败", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val achvImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val text = runCatching {
+                ctx.contentResolver.openInputStream(uri)
+                    ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            }.getOrNull()
+            if (text.isNullOrBlank()) {
+                Toast.makeText(ctx, "读取文件失败", Toast.LENGTH_SHORT).show()
+            } else {
+                pendingAchvImport = text
+            }
+        }
+    }
     if (confirmClear) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
@@ -2918,21 +2948,38 @@ private fun SettingsSub(
             }
         )
     }
-    if (confirmRegen) {
+    val pendingAchv = pendingAchvImport
+    if (pendingAchv != null) {
         AlertDialog(
-            onDismissRequest = { confirmRegen = false },
-            title = { Text("生成新用户 ID") },
+            onDismissRequest = { pendingAchvImport = null },
+            title = { Text("导入成就数据") },
             text = {
-                Text("将生成一个新的用户 ID（UUID）。本机成就进度、达成次数都会保留，只更换对外展示和导出使用的 ID。")
+                Text(
+                    "合并：保留本机进度，解锁记录取并集、统计取较大值。\n" +
+                        "覆盖：用导入的数据替换本机成就记录。",
+                    fontSize = 13.sp
+                )
             },
             confirmButton = {
-                TextButton(onClick = {
-                    confirmRegen = false
-                    onRegenerateId()
-                }) { Text("生成") }
+                Row {
+                    TextButton(onClick = {
+                        Toast.makeText(
+                            ctx, achievements.importState(pendingAchv, merge = true),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        pendingAchvImport = null
+                    }) { Text("合并") }
+                    TextButton(onClick = {
+                        Toast.makeText(
+                            ctx, achievements.importState(pendingAchv, merge = false),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        pendingAchvImport = null
+                    }) { Text("覆盖") }
+                }
             },
             dismissButton = {
-                TextButton(onClick = { confirmRegen = false }) { Text("取消") }
+                TextButton(onClick = { pendingAchvImport = null }) { Text("取消") }
             }
         )
     }
@@ -3046,13 +3093,22 @@ private fun SettingsSub(
                             enabled = !trainStatus.updating
                         ) { Text(if (trainStatus.updating) "更新中…" else "更新") }
                     }
-                    if (trainStatus.updating && trainStatus.progress.isNotEmpty()) {
-                        Text(
-                            trainStatus.progress,
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.padding(top = 6.dp)
-                        )
+                    if (trainStatus.updating) {
+                        val pct = trainStatus.progressPercent
+                        if (pct != null) {
+                            LinearProgressIndicator(
+                                progress = { pct.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth().height(6.dp).padding(top = 8.dp)
+                            )
+                        }
+                        if (trainStatus.progress.isNotEmpty()) {
+                            Text(
+                                trainStatus.progress,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.padding(top = 6.dp)
+                            )
+                        }
                     }
                     val err = trainStatus.error
                     if (err != null) {
@@ -3465,55 +3521,28 @@ private fun SettingsSub(
                 border = BorderStroke(1.dp, Color(0xFFE3EAF3))
             ) {
                 Column(Modifier.padding(14.dp)) {
-                    Text("用户名", fontWeight = FontWeight.SemiBold)
+                    Text("成就数据", fontWeight = FontWeight.SemiBold)
                     Text(
-                        "显示在成就页、分享卡片和导出的成就数据里（最多 20 字）",
+                        "用户名在成就页点「用户：未设置用户名」修改；这里只保留导入、导出。",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.outline
                     )
                     Row(
                         Modifier.fillMaxWidth().padding(top = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        OutlinedTextField(
-                            value = nameDraft,
-                            onValueChange = { if (it.length <= 20) nameDraft = it },
-                            singleLine = true,
-                            placeholder = { Text("例如：守听者", fontSize = 13.sp) },
+                        OutlinedButton(
+                            onClick = { achvExportLauncher.launch("lbj-achievements.json") },
                             modifier = Modifier.weight(1f)
-                        )
-                        Button(
-                            onClick = {
-                                onSaveUserName(nameDraft)
-                                Toast.makeText(ctx, "用户名已保存", Toast.LENGTH_SHORT).show()
-                            },
-                            enabled = nameDraft.trim() != userName
-                        ) { Text("保存") }
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Text("用户 ID（UUID）", fontWeight = FontWeight.SemiBold)
-                    Text(
-                        userId.ifEmpty { "生成中…" },
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = Color(0xFF1565C0),
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
-                    Row(
-                        Modifier.fillMaxWidth().padding(top = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(onClick = {
-                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("userId", userId))
-                            Toast.makeText(ctx, "用户 ID 已复制", Toast.LENGTH_SHORT).show()
-                        }) { Text("复制 ID") }
-                        OutlinedButton(onClick = { confirmRegen = true }) { Text("生成新 ID") }
+                        ) { Text("导出成就") }
+                        OutlinedButton(
+                            onClick = { achvImportLauncher.launch(arrayOf("*/*")) },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("导入成就") }
                     }
                     Text(
                         "成就进度、统计与达成次数只保存在本机（achievements_state.json），" +
-                            "清空记录不会清除成就；导出/导入和网页展示使用这里的用户名与用户 ID。",
+                            "清空记录不会清除成就。",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.outline,
                         modifier = Modifier.padding(top = 8.dp)

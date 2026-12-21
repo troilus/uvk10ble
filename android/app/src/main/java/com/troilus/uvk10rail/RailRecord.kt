@@ -428,7 +428,7 @@ data class RailRecord(
             val lon = longitude
             val regOk = registration.length == 8 && registration.all { it.isDigit() }
             if (hasDetail && regOk && model.isNotEmpty() && model != "--" &&
-                routeName.isNotEmpty() && lat != null && lon != null) {
+                routeName.isNotEmpty() && routeOk(routeName) && lat != null && lon != null) {
                 de = LbjDetailHalf(
                     model, registration, routeName, trainPrefix, lat, lon,
                     address.toInt(), rssi, timeMs
@@ -490,8 +490,26 @@ data class RailRecord(
         private fun isLbj(a: UInt) = (a - 1233999u) <= 3u
         private fun direction(f: Int) = if (f == 3) "上行" else if (f == 1) "下行" else "--"
 
-        private fun cellsDigitsOrSpace(s: CharSequence): Boolean {
-            var digits = 0
+        /** Reject garbled / implausible route names ("成都孰]?"); a real name
+         *  has at least one Chinese character and only CJK/letters/digits or
+         *  common punctuation. */
+        private fun routeOk(s: String): Boolean {
+            val t = s.trim()
+            if (t.isEmpty() || t.length > 12) return false
+            var cjk = false
+            for (c in t) {
+                when {
+                    c in '\u4e00'..'\u9fff' -> cjk = true
+                    c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' -> {}
+                    c == '（' || c == '）' || c == '(' || c == ')' ||
+                        c == '·' || c == '-' || c == '_' -> {}
+                    else -> return false
+                }
+            }
+            return cjk
+        }
+
+        private fun cellsDigitsOrSpace(s: CharSequence): Boolean {            var digits = 0
             for (c in s) {
                 if (c in '0'..'9') digits++
                 else if (c != ' ') return false
@@ -525,7 +543,7 @@ data class RailRecord(
             val mc = reg.substring(0, 3).toIntOrNull() ?: return null
             if (!MODELS.containsKey(mc)) return null
             val chars = d.toList()
-            if (decodeRoute(chars).isEmpty()) return null
+            if (!routeOk(decodeRoute(chars))) return null
             if (dmsToDeg(chars.subList(30, 39), 3, 'E') == null) return null
             if (dmsToDeg(chars.subList(39, 47), 2, 'N') == null) return null
             return chars

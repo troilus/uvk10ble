@@ -387,38 +387,6 @@ class AchievementEngine(
         }
     }
 
-    /** Records one line name (LBJ 线路名 or 时刻表区间线路名) and matches it
-     *  against the OpenRailwayMap line-number catalogue. */
-    private fun addRouteName(route: String, at: Long = currentAt, lbj: Boolean = true) {
-        val name = route.trim()
-        if (name.isEmpty()) return
-        setsAdd("routes", name)
-        tally("routes", name, at)
-        if (lbj) setsAdd("lbjRoutes", name) else {
-            setsAdd("ttLines", name)
-            tally("ttLines", name, at)
-        }
-        for (line in railCatalog.match(name)) {
-            setsAdd("railLines", line.no)
-            tally("railLines", line.no, at)
-            setsAdd("railGroups", line.group)
-            when (line.group) {
-                "trunk" -> {
-                    setsAdd("railTrunk", line.no)
-                    tally("railTrunk", line.no, at)
-                }
-                "hsr" -> {
-                    setsAdd("railHsr", line.no)
-                    tally("railHsr", line.no, at)
-                }
-                else -> {
-                    setsAdd("railLocal", line.no)
-                    tally("railLocal", line.no, at)
-                }
-            }
-        }
-    }
-
     private fun applyTrainInfo(rec: RailRecord, info: TrainInfo) {
         val at = rec.timeMs
         val bureau = info.bureau.trim()
@@ -453,14 +421,20 @@ class AchievementEngine(
                 tally("stations", name, at)
             }
         }
+        /* 时刻表线路只进 ttLines，不进用户看到的「线路」收集，也不匹配
+         * 线路图鉴；否则没收到过的线路（如广珠城际线）也会出现并重复累计。 */
+        val timetableLines = LinkedHashSet<String>()
         for (s in info.stops) {
             val line = s.line.trim()
-            if (line.isNotEmpty()) {
-                for (part in line.split('/')) {
-                    val nm = part.trim()
-                    if (nm.isNotEmpty()) addRouteName(nm, at, lbj = false)
-                }
+            if (line.isEmpty()) continue
+            for (part in line.split('/')) {
+                val nm = part.trim()
+                if (nm.isNotEmpty()) timetableLines.add(nm)
             }
+        }
+        for (nm in timetableLines) {
+            setsAdd("ttLines", nm)
+            tally("ttLines", nm, at)
         }
     }
 
@@ -537,7 +511,7 @@ class AchievementEngine(
 
     /** Short card description stored with each achievement witness. */
     private fun summaryOf(rec: RailRecord): String {
-        val sb = StringBuilder()
+        val sb = StringBuilder(if (rec.kind == RailRecord.Kind.LBJ) "LBJ · " else "TDCS · ")
         val train = rec.displayTrain
         if (train.isNotEmpty() && train != "--") sb.append(train)
         val tt = rec.trainType
@@ -1637,7 +1611,7 @@ class AchievementEngine(
         val root = JSONObject()
         root.put("kind", "lbj-achievements")
         root.put("schema", 1)
-        root.put("model", 2)
+        root.put("model", 3)
         root.put("owner", owner)
         root.put("name", userName)
         root.put("updatedAt", updatedAt)
@@ -1724,7 +1698,7 @@ class AchievementEngine(
             userName = o.optString("name", "")
             /* One-time upgrade from per-page/per-frame stats: keep the profile,
              * drop the counters and rebuild them from the merged cards. */
-            if (o.optInt("model", 0) != 2) {
+            if (o.optInt("model", 0) != 3) {
                 backfilled = false
                 return
             }
