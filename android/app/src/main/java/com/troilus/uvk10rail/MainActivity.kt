@@ -1466,6 +1466,7 @@ private fun RailScreen(
                     trainStatus = trainStatus,
                     onUpdateTrainData = { scope.launch { trainRepo.update() } },
                     achievements = achievements,
+                    repo = repo,
                     onLabelSize = onLabelSize,
                     onTextScale = onTextScale,
                     onCheckUpdate = onCheckUpdate,
@@ -2892,6 +2893,7 @@ private fun SettingsSub(
     trainStatus: TrainDataStatus,
     onUpdateTrainData: () -> Unit,
     achievements: AchievementEngine,
+    repo: RailRepository,
     onLabelSize: (Float) -> Unit,
     onTextScale: (Float) -> Unit,
     onCheckUpdate: () -> Unit,
@@ -2905,6 +2907,7 @@ private fun SettingsSub(
     var confirmClear by remember { mutableStateOf(false) }
     var pendingAchvImport by remember { mutableStateOf<String?>(null) }
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     val achvExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
@@ -2929,6 +2932,45 @@ private fun SettingsSub(
                 Toast.makeText(ctx, "读取文件失败", Toast.LENGTH_SHORT).show()
             } else {
                 pendingAchvImport = text
+            }
+        }
+    }
+    val cardsExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            val ok = runCatching {
+                ctx.contentResolver.openOutputStream(uri)?.use {
+                    it.write(repo.exportCardsJson().toByteArray(Charsets.UTF_8))
+                }
+            }.isSuccess
+            Toast.makeText(ctx, if (ok) "已导出卡片数据" else "导出失败", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val cardsImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val text = runCatching {
+                ctx.contentResolver.openInputStream(uri)
+                    ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            }.getOrNull()
+            if (text.isNullOrBlank()) {
+                Toast.makeText(ctx, "读取卡片文件失败", Toast.LENGTH_SHORT).show()
+            } else {
+                scope.launch {
+                    try {
+                        val res = repo.importCardsJson(text)
+                        achievements.ingestImportedCards(res.records)
+                        Toast.makeText(
+                            ctx,
+                            "已合并卡片：LBJ ${res.lbj} 张，TDCS ${res.tdcs} 张",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } catch (e: Exception) {
+                        Toast.makeText(ctx, e.message ?: "导入卡片失败", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         }
     }
@@ -3547,6 +3589,36 @@ private fun SettingsSub(
                         color = MaterialTheme.colorScheme.outline,
                         modifier = Modifier.padding(top = 8.dp)
                     )
+                }
+            }
+        }
+        item { SectionTitle("卡片数据") }
+        item {
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFE3EAF3))
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text("LBJ / TDCS 接收卡片", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "导出为 JSON，可在网页版或另一台手机合并导入；只合并、不覆盖。",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { cardsExportLauncher.launch("lbj-cards.json") },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("导出卡片") }
+                        OutlinedButton(
+                            onClick = { cardsImportLauncher.launch(arrayOf("*/*")) },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("导入合并卡片") }
+                    }
                 }
             }
         }

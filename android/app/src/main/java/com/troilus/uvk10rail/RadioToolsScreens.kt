@@ -397,7 +397,7 @@ internal fun FirmwareToolsScreen(target: ToolTarget) {
                             .fillMaxWidth()
                             .clickable(enabled = !busy) {
                                 fetch(
-                                    "archive/" + entry.name,
+                                    entry.name,
                                     "fw",
                                     entry.size
                                 )

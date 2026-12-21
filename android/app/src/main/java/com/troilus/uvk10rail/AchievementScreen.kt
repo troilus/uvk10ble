@@ -708,6 +708,8 @@ private fun CollectionDialog(engine: AchievementEngine, onDismiss: () -> Unit) {
                 Spacer(Modifier.height(12.dp))
                 CollectionSection(engine, "线路", "routes", "🗺️", state)
                 Spacer(Modifier.height(12.dp))
+                CollectionSection(engine, "未匹配线路", "unmatchedRoutes", "❔", state)
+                Spacer(Modifier.height(12.dp))
                 CollectionSection(engine, "车次类型", "trainTypes", "🔤", state)
                 Spacer(Modifier.height(12.dp))
                 CollectionSection(engine, "担当局段", "bureaus", "🚩", state)

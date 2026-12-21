@@ -33,6 +33,45 @@ class RailLineCatalog(val lines: List<RailLine>, val groups: List<Pair<String, S
         return index[n] ?: emptyList()
     }
 
+    /** Exact match, then punctuation/extra-letter strip, then 1–2 char typo
+     *  tolerance.  Returns [] when nothing plausible matches. */
+    fun resolve(routeName: String): List<RailLine> {
+        val n = normalize(routeName)
+        if (n.isEmpty()) return emptyList()
+        index[n]?.let { return it }
+        var base = n.replace(Regex("[（）()·_\\-\\[\\]?]"), "").replace(Regex("[A-Za-z]+$"), "")
+        if (base.isEmpty()) base = n
+        index[base]?.let { return it }
+        var best: List<RailLine>? = null
+        var bestD = 99
+        for ((key, lines) in index) {
+            if (kotlin.math.abs(key.length - base.length) > 2) continue
+            val d = editDistance(key, base)
+            val limit = if (base.length >= 5) 2 else 1
+            if (d > limit) continue
+            if (d < bestD) { best = lines; bestD = d }
+            else if (d == bestD) best = null
+        }
+        return best ?: emptyList()
+    }
+
+    private fun editDistance(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        var prev = IntArray(b.length + 1) { it }
+        var cur = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            cur[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                cur[j] = minOf(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            }
+            val t = prev; prev = cur; cur = t
+        }
+        return prev[b.length]
+    }
+
     companion object {
         fun normalize(s: String): String {
             var t = s.trim().replace(" ", "").replace("　", "")

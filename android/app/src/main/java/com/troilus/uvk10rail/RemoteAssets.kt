@@ -44,6 +44,7 @@ object RemoteAssets {
     private const val BRANCH = "main"
     private const val API = "https://api.github.com/repos/troilus/lbjradioweb/contents/"
     private const val BASE = "https://lbj.xanyi.eu.org/archive/"
+    private const val RAW = "https://raw.githubusercontent.com/troilus/lbjradioweb/main/archive/"
     private const val CACHE_TTL_MS = 10 * 60 * 1000L
 
     val FONTS = listOf(
@@ -166,7 +167,30 @@ object RemoteAssets {
         if (cache.exists() && (expectedSize <= 0 || cache.length() == expectedSize)) {
             return@withContext cache.readBytes()
         }
-        val conn = (URL(BASE + path).openConnection() as HttpURLConnection).apply {
+        var lastError: Exception? = null
+        for (base in listOf(BASE, RAW)) {
+            try {
+                val bytes = fetchBytes(base + path, expectedSize, onProgress)
+                try {
+                    if (cache.exists()) cache.delete()
+                    cache.writeBytes(bytes)
+                } catch (_: Exception) { }
+                return@withContext bytes
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw IllegalStateException(
+            "下载失败：${lastError?.message ?: "网络错误"}（已试站点与 GitHub 备用源）"
+        )
+    }
+
+    private fun fetchBytes(
+        url: String,
+        expectedSize: Long,
+        onProgress: (Float) -> Unit
+    ): ByteArray {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15000
             readTimeout = 60000
             instanceFollowRedirects = true
@@ -194,11 +218,7 @@ object RemoteAssets {
                     "文件大小不符（${bytes.size} ≠ $expectedSize 字节），列表可能过期，试一次刷新"
                 )
             }
-            try {
-                if (cache.exists()) cache.delete()
-                cache.writeBytes(bytes)
-            } catch (_: Exception) { }
-            bytes
+            return bytes
         } finally {
             conn.disconnect()
         }

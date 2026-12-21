@@ -280,6 +280,21 @@ class AchievementEngine(
         resolveTrainInfo(rec)
     }
 
+    /** Feed merged cards that were just imported from another device. */
+    fun ingestImportedCards(records: List<RailRecord>) {
+        if (records.isEmpty()) return
+        for (r in records) {
+            val snap = if (r.kind == RailRecord.Kind.LBJ) r.lbjCard() else null
+            if (r.kind == RailRecord.Kind.LBJ && snap == null) continue
+            val summary = summaryOf(r)
+            applyCardSnapshot(r, snap, dry = false, summary = summary)
+            evaluate(notify = false, at = snap?.timeMs ?: r.timeMs, summary = summary)
+        }
+        updatedAt = System.currentTimeMillis()
+        publish()
+        scheduleSave()
+    }
+
     /** First run after upgrading: fold the records already on disk into stats. */
     fun ensureBackfilled(records: List<RailRecord>) {
         val items = ArrayList<Triple<RailRecord, LbjCardSnap?, Long>>(records.size)
@@ -1006,6 +1021,8 @@ class AchievementEngine(
             if (s.address != 0) cardTally(cs, "lbjAddrs", s.address.toString(), at, dry)
         }
         if (d != null) {
+            val routeLines = if (d.routeName.isNotEmpty()) railCatalog.resolve(d.routeName) else emptyList()
+            val canonicalRoute = routeLines.firstOrNull()?.name ?: ""
             if (!cs.detail) {
                 cs.detail = true
                 if (!dry) add("lbj.detail", 1.0)
@@ -1024,8 +1041,12 @@ class AchievementEngine(
                 if (d.prefix.isNotEmpty()) setsAdd("lbjPrefixes", d.prefix)
                 if (d.registration.isNotEmpty()) setsAdd("lbjRegs", d.registration)
                 if (d.routeName.isNotEmpty()) {
-                    setsAdd("lbjRoutes", d.routeName)
-                    setsAdd("routes", d.routeName)
+                    if (canonicalRoute.isNotEmpty()) {
+                        setsAdd("lbjRoutes", canonicalRoute)
+                        setsAdd("routes", canonicalRoute)
+                    } else {
+                        setsAdd("unmatchedRoutes", d.routeName)
+                    }
                 }
                 maxCounter("geo.latMax", d.latitude)
                 minCounter("geo.latMin", d.latitude)
@@ -1049,7 +1070,7 @@ class AchievementEngine(
             if (!dry) setsAdd("lbjCells", cell)
             cardTally(cs, "lbjCells", cell, at, dry)
             if (!dry) {
-                railCatalog.match(d.routeName).forEach { line ->
+                routeLines.forEach { line ->
                     setsAdd("railLines", line.no)
                     setsAdd("railGroups", line.group)
                     when (line.group) {
@@ -1062,9 +1083,13 @@ class AchievementEngine(
             cardTally(cs, "models", d.model, at, dry)
             cardTally(cs, "lbjPrefixes", d.prefix, at, dry)
             cardTally(cs, "lbjRegs", d.registration, at, dry)
-            if (d.routeName.isNotEmpty()) cardTally(cs, "routes", d.routeName, at, dry)
+            if (canonicalRoute.isNotEmpty()) {
+                cardTally(cs, "routes", canonicalRoute, at, dry)
+            } else if (d.routeName.isNotEmpty()) {
+                cardTally(cs, "unmatchedRoutes", d.routeName, at, dry)
+            }
             if (d.address != 0) cardTally(cs, "lbjAddrs", d.address.toString(), at, dry)
-            railCatalog.match(d.routeName).forEach { line ->
+            routeLines.forEach { line ->
                 cardTally(cs, "railLines", line.no, at, dry)
                 when (line.group) {
                     "trunk" -> cardTally(cs, "railTrunk", line.no, at, dry)
@@ -1611,7 +1636,7 @@ class AchievementEngine(
         val root = JSONObject()
         root.put("kind", "lbj-achievements")
         root.put("schema", 1)
-        root.put("model", 3)
+        root.put("model", 4)
         root.put("owner", owner)
         root.put("name", userName)
         root.put("updatedAt", updatedAt)
@@ -1698,7 +1723,7 @@ class AchievementEngine(
             userName = o.optString("name", "")
             /* One-time upgrade from per-page/per-frame stats: keep the profile,
              * drop the counters and rebuild them from the merged cards. */
-            if (o.optInt("model", 0) != 3) {
+            if (o.optInt("model", 0) != 4) {
                 backfilled = false
                 return
             }

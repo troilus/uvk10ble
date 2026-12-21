@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -489,6 +490,125 @@ class RailRepository(private val context: Context) {
         } catch (e: Exception) {
             RailDebug.log("DB", "写文件失败：${e.message}")
         }
+    }
+
+    /* ------------------------- card records export/import ------------------ */
+
+    data class CardImportResult(
+        val lbj: Int,
+        val tdcs: Int,
+        val records: List<RailRecord>
+    )
+
+    fun exportCardsJson(): String {
+        val lbj = JSONArray()
+        val tdcs = JSONArray()
+        for (r in _records.value) {
+            if (r.kind == RailRecord.Kind.LBJ) {
+                val pages = JSONArray()
+                val times = r.normalizedRawTimes()
+                for (i in r.rawPages.indices) {
+                    val page = JSONObject()
+                        .put("bcd", r.rawPages[i])
+                        .put("addr", r.rawPageAddrs.getOrNull(i) ?: r.address.toLong())
+                        .put("func", r.rawPageFuncs.getOrNull(i) ?: r.funcBits)
+                        .put("rssi", r.rawPageRssis.getOrNull(i) ?: r.rssi)
+                        .put("time", times.getOrNull(i) ?: r.timeMs)
+                    pages.put(page)
+                }
+                if (pages.length() == 0 && r.bcd.isNotEmpty()) {
+                    pages.put(
+                        JSONObject().put("bcd", r.bcd)
+                            .put("addr", r.address.toLong())
+                            .put("func", r.funcBits)
+                            .put("rssi", r.rssi)
+                            .put("time", r.timeMs)
+                    )
+                }
+                lbj.put(JSONObject().put("hits", r.hits).put("raw", pages))
+            } else {
+                if (r.rawFrame.size < 45) continue
+                val frame = JSONArray()
+                for (b in r.rawFrame) frame.put(b.toInt() and 0xFF)
+                tdcs.put(
+                    JSONObject().put("hits", r.hits)
+                        .put("time", r.timeMs)
+                        .put("rssi", r.rssi)
+                        .put("raw", frame)
+                )
+            }
+        }
+        return JSONObject()
+            .put("kind", "lbj-cards")
+            .put("schema", 1)
+            .put("exportedAt", System.currentTimeMillis())
+            .put("lbj", lbj)
+            .put("tdcs", tdcs)
+            .toString(2)
+    }
+
+    suspend fun importCardsJson(raw: String): CardImportResult = withContext(Dispatchers.IO) {
+        val root = JSONObject(raw)
+        if (root.optString("kind") != "lbj-cards") {
+            throw IllegalArgumentException("不是卡片数据（需要 lbj-cards JSON）")
+        }
+        val touched = LinkedHashMap<String, RailRecord>()
+        var lbjCount = 0
+        var tdcsCount = 0
+        val lbjArr = root.optJSONArray("lbj") ?: JSONArray()
+        for (i in 0 until lbjArr.length()) {
+            val card = lbjArr.optJSONObject(i) ?: continue
+            val pages = card.optJSONArray("raw") ?: continue
+            val sorted = (0 until pages.length()).mapNotNull { pages.optJSONObject(it) }
+                .sortedBy { it.optLong("time", 0L) }
+            var touchedOne: RailRecord? = null
+            for (p in sorted) {
+                val bcd = p.optString("bcd", "")
+                if (bcd.isEmpty()) continue
+                val ble = BleProtocol.RailRawRecord(
+                    type = 1,
+                    addr = p.optLong("addr", 0L).toUInt(),
+                    functionBits = p.optInt("func", 0),
+                    bcd = bcd,
+                    frame = ByteArray(0)
+                )
+                val rec = RailRecord.lbj(
+                    ble,
+                    rssi = p.optInt("rssi", card.optInt("rssi", 0)),
+                    nowMs = p.optLong("time", card.optLong("time", System.currentTimeMillis())),
+                    sess = null
+                )
+                val up = upsert(rec)
+                touchedOne = up.record
+                touched[up.record.id] = up.record
+            }
+            touchedOne?.let {
+                it.hits = maxOf(it.hits, card.optInt("hits", 1))
+            }
+            if (touchedOne != null) lbjCount++
+        }
+        val tdcsArr = root.optJSONArray("tdcs") ?: JSONArray()
+        for (i in 0 until tdcsArr.length()) {
+            val card = tdcsArr.optJSONObject(i) ?: continue
+            val rawFrame = card.optJSONArray("raw") ?: continue
+            if (rawFrame.length() < 45) continue
+            val frame = ByteArray(rawFrame.length()) { k ->
+                (rawFrame.optInt(k, 0) and 0xFF).toByte()
+            }
+            val ble = BleProtocol.RailRawRecord(
+                type = 2, addr = 0u, functionBits = 0, bcd = "", frame = frame
+            )
+            val rec = RailRecord.tdcs(
+                ble,
+                rssi = card.optInt("rssi", 0),
+                nowMs = card.optLong("time", System.currentTimeMillis())
+            ) ?: continue
+            val up = upsert(rec)
+            up.record.hits = maxOf(up.record.hits, card.optInt("hits", 1))
+            touched[up.record.id] = up.record
+            tdcsCount++
+        }
+        CardImportResult(lbjCount, tdcsCount, touched.values.toList())
     }
 
     private fun load() {
