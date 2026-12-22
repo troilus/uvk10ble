@@ -42,17 +42,24 @@ class RailLineCatalog(val lines: List<RailLine>, val groups: List<Pair<String, S
         var base = n.replace(Regex("[（）()·_\\-\\[\\]?]"), "").replace(Regex("[A-Za-z]+$"), "")
         if (base.isEmpty()) base = n
         index[base]?.let { return it }
-        var best: List<RailLine>? = null
-        var bestD = 99
-        for ((key, lines) in index) {
+        val candidates = ArrayList<Pair<Int, String>>()
+        for ((key, _) in index) {
             if (kotlin.math.abs(key.length - base.length) > 2) continue
             val d = editDistance(key, base)
             val limit = if (base.length >= 5) 2 else 1
-            if (d > limit) continue
-            if (d < bestD) { best = lines; bestD = d }
-            else if (d == bestD) best = null
+            if (d <= limit) candidates.add(d to key)
         }
-        return best ?: emptyList()
+        if (candidates.isEmpty()) return emptyList()
+        val prefix = candidates.filter { base.startsWith(it.second) || it.second.startsWith(base) }
+        val pick = if (prefix.isNotEmpty()) {
+            prefix.sortedWith(compareBy<Pair<Int, String>> { it.second.length }
+                .thenBy { it.first }.thenBy { it.second }).first()
+        } else {
+            candidates.sortedWith(compareBy<Pair<Int, String>> { it.first }
+                .thenBy { kotlin.math.abs(it.second.length - base.length) }
+                .thenBy { it.second.length }.thenBy { it.second }).first()
+        }
+        return index[pick.second] ?: emptyList()
     }
 
     private fun editDistance(a: String, b: String): Int {

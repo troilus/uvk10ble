@@ -115,6 +115,7 @@ class AchievementEngine(
     private var backfilled = false
     private var updatedAt = 0L
     private var namedDirty = true
+    private var routeSanitizePending = false
     /** Timetable data version whose bureau/duration stats were backfilled. */
     private var timetableVersion = ""
     private var timetableBackfilling = false
@@ -138,6 +139,11 @@ class AchievementEngine(
     init {
         loadState()
         loadCatalog()
+        if (routeSanitizePending) {
+            routeSanitizePending = false
+            sanitizeRoutes()
+            evaluate(notify = false)
+        }
         publish()
     }
 
@@ -1451,6 +1457,84 @@ class AchievementEngine(
         if (out.isEmpty()) sets.remove("namedLocos") else sets["namedLocos"] = out
     }
 
+    /** Rebuilds route sets after a fuzzy match change or an old import. */
+    private fun sanitizeRoutes() {
+        val names = LinkedHashSet<String>()
+        sets["routes"]?.let { names.addAll(it) }
+        sets["lbjRoutes"]?.let { names.addAll(it) }
+        sets["unmatchedRoutes"]?.let { names.addAll(it) }
+        val oldTally = tallies["routes"] ?: emptyMap()
+        val oldLbjTally = tallies["lbjRoutes"] ?: emptyMap()
+        val oldFirst = tallyFirst["routes"] ?: emptyMap()
+        val canonical = LinkedHashMap<String, Int>()
+        val canonicalFirst = HashMap<String, Long>()
+        val canonicalLines = HashMap<String, List<RailLine>>()
+        val unmatched = LinkedHashMap<String, Int>()
+        for (name in names) {
+            val count = maxOf(oldTally[name] ?: 0, oldLbjTally[name] ?: 0, 1)
+            val first = oldFirst[name] ?: 0L
+            val lines = railCatalog.resolve(name)
+            if (lines.isNotEmpty()) {
+                val key = lines.first().name
+                canonical[key] = maxOf(canonical[key] ?: 0, count)
+                val oldFirstAt = canonicalFirst[key] ?: 0L
+                if (first > 0L && (oldFirstAt <= 0L || first < oldFirstAt)) {
+                    canonicalFirst[key] = first
+                }
+                canonicalLines[key] = lines
+            } else if (plausibleRoute(name)) {
+                unmatched[name] = maxOf(unmatched[name] ?: 0, count)
+            }
+        }
+        for (k in listOf(
+            "routes", "lbjRoutes", "unmatchedRoutes", "railLines", "railGroups",
+            "railTrunk", "railHsr", "railLocal"
+        )) {
+            sets.remove(k)
+            tallies.remove(k)
+            tallyFirst.remove(k)
+        }
+        for ((name, count) in canonical) {
+            sets.getOrPut("routes") { HashSet() }.add(name)
+            sets.getOrPut("lbjRoutes") { HashSet() }.add(name)
+            tallies.getOrPut("routes") { HashMap() }[name] = count
+            canonicalFirst[name]?.takeIf { it > 0L }?.let {
+                tallyFirst.getOrPut("routes") { HashMap() }[name] = it
+            }
+            for (line in canonicalLines[name] ?: emptyList()) {
+                sets.getOrPut("railLines") { HashSet() }.add(line.no)
+                tallies.getOrPut("railLines") { HashMap() }[line.no] =
+                    (tallies["railLines"]?.get(line.no) ?: 0) + 1
+                sets.getOrPut("railGroups") { HashSet() }.add(line.group)
+                val bucket = when (line.group) {
+                    "trunk" -> "railTrunk"
+                    "hsr" -> "railHsr"
+                    else -> "railLocal"
+                }
+                sets.getOrPut(bucket) { HashSet() }.add(line.no)
+                tallies.getOrPut(bucket) { HashMap() }[line.no] =
+                    (tallies[bucket]?.get(line.no) ?: 0) + 1
+            }
+        }
+        for ((name, count) in unmatched) {
+            sets.getOrPut("unmatchedRoutes") { HashSet() }.add(name)
+            tallies.getOrPut("unmatchedRoutes") { HashMap() }[name] = count
+        }
+        val lineIds = unlocks.keys.filter {
+            it.startsWith("line_") || it.startsWith("collect_routes_")
+        }
+        lineIds.forEach { unlocks.remove(it) }
+        hits.keys.filter {
+            it.startsWith("line_") || it.startsWith("collect_routes_")
+        }.forEach { hits.remove(it) }
+    }
+
+    private fun plausibleRoute(s: String): Boolean {
+        if (s.isBlank()) return false
+        if (s.any { it == '?' || it == '[' || it == ']' || it == '\uFFFD' }) return false
+        return s.any { it in '\u4e00'..'\u9fff' }
+    }
+
     /* ------------------------------ metrics -------------------------------- */
 
     fun metric(name: String): Double {
@@ -1636,7 +1720,7 @@ class AchievementEngine(
         val root = JSONObject()
         root.put("kind", "lbj-achievements")
         root.put("schema", 1)
-        root.put("model", 4)
+        root.put("model", 5)
         root.put("owner", owner)
         root.put("name", userName)
         root.put("updatedAt", updatedAt)
@@ -1721,12 +1805,14 @@ class AchievementEngine(
             val o = JSONObject(stateFile.readText())
             owner = o.optString("owner", "").ifEmpty { UUID.randomUUID().toString() }
             userName = o.optString("name", "")
-            /* One-time upgrade from per-page/per-frame stats: keep the profile,
-             * drop the counters and rebuild them from the merged cards. */
-            if (o.optInt("model", 0) != 4) {
+            /* Older per-page stats must be rebuilt from cards; model 4 only
+             * needs the polluted route/line sets cleaned. */
+            val storedModel = o.optInt("model", 0)
+            if (storedModel < 4) {
                 backfilled = false
                 return
             }
+            routeSanitizePending = storedModel != 5
             backfilled = o.optBoolean("backfilled", false)
             updatedAt = o.optLong("updatedAt", 0L)
             timetableVersion = o.optString("timetableVersion", "")
@@ -1918,6 +2004,7 @@ class AchievementEngine(
         backfilled = true
         updatedAt = System.currentTimeMillis()
         namedDirty = true
+        sanitizeRoutes()
         val newly = evaluate(notify = false)
         publish()
         writeNow()
