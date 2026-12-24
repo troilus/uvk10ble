@@ -452,7 +452,9 @@ class BleManager(private val appContext: Context) {
             } else {
                 writeAck = CompletableDeferred()
                 val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    g.writeCharacteristic(ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                    g.writeCharacteristic(
+                        ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    ) == android.bluetooth.BluetoothStatusCodes.SUCCESS
                 } else {
                     @Suppress("DEPRECATION")
                     ch.value = chunk
