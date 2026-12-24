@@ -16,6 +16,13 @@
   crc16_8408(payload) u16 LE | DC BA`。
   CRC：init 0xFFFF，反射 poly 0x8408，最后取反。
 - 握手 `0x02BC → 0x02BD`，回复 body 前 16 字节是版本字符串（NUL 结尾）。
+- K10 的 `FFF2` 只转发 **write without response**（Write Command）；带应答的 Write
+  Request 在 GATT 层成功但模块不往电台串口转发，表现就是“握手未收到 0x02BD”。
+  见 `lbjradioweb/_offline/railtnc/js/ble.js` 的实测注释，`BleManager.writeRaw()`
+  现在先无应答、失败才回退带应答。
+- `0x02BC` 只发 8 字节 body（session + UTC）＝ 20 B 整帧：固件只读 `body[0..3]`
+  和 `body[4..7]`，iOS 附带的 16 字节手机坐标被忽略，却把帧撑到 32 B 而必须分包。
+  K10 连接也要 `requestMtu(185)`，一帧尽量一次写完；分包之间留 5 ms，并用锁串行化。
 - RAIL：`0x0740 → 0x0741`（轮询全部页），`0x0744` 是解码时主动推一页。
   body = `[Len][Drops][Mode][Rssi int8][type][plen][payload]...`。
   - type 1 = LBJ：`addr u32 LE + func u8 + ASCII BCD`；

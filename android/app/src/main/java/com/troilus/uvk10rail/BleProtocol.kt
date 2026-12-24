@@ -54,35 +54,26 @@ object BleProtocol {
         return out
     }
 
-    /** Handshake with phone position (ddmm.mmmm x 10000 + altitude, optional). */
+    /**
+     * Handshake: session + UTC only, 8-byte body -> a 20-byte frame.
+     *
+     * The firmware's 0x02BC handler reads just body[0..3] (session) and
+     * body[4..7] (UTC); the 16-byte phone-position block the iOS app appends
+     * is ignored there.  Sending it anyway makes the frame 32 bytes, which no
+     * longer fits one MTU-23 write, and the K10 module does not reliably
+     * forward split writes.  The web page sends exactly this 20-byte packet.
+     */
     fun makeHandshake(
         session: UInt = DEFAULT_SESSION_ID,
-        utc: UInt = (System.currentTimeMillis() / 1000L).toUInt(),
-        latDeg: Double? = null,
-        lonDeg: Double? = null,
-        altitudeMeters: Double? = null
+        utc: UInt = (System.currentTimeMillis() / 1000L).toUInt()
     ): ByteArray {
-        val body = ByteArray(20)
+        val body = ByteArray(8)
         putU32(body, 0, session)
         putU32(body, 4, utc)
-        if (latDeg != null && lonDeg != null) {
-            body[8] = 1
-            body[9] = if (latDeg >= 0) 'N'.code.toByte() else 'S'.code.toByte()
-            body[10] = if (lonDeg >= 0) 'E'.code.toByte() else 'W'.code.toByte()
-            body[11] = 0
-            putU32(body, 12, toStockDDMM(kotlin.math.abs(latDeg)))
-            putU32(body, 16, toStockDDMM(kotlin.math.abs(lonDeg)))
-        }
         return packFrame(CMD_HANDSHAKE, body)
     }
 
     fun makeRailPoll(): ByteArray = packFrame(CMD_RAIL_POLL)
-
-    private fun toStockDDMM(absDeg: Double): UInt {
-        val d = kotlin.math.floor(absDeg)
-        val m = (absDeg - d) * 60.0
-        return ((d * 1_000_000.0 + m * 10_000.0).toLong()).toUInt()
-    }
 
     // ---- one raw record from a 0x0741/0x0744 body ----
     data class RailRawRecord(

@@ -749,21 +749,27 @@ class MainActivity : ComponentActivity() {
                     } else {
                         /* K10 Pro built-in BLE: 0x0744 push is primary and the
                          * 2 s 0x0740 poll is only the catch-up fallback, same
-                         * as the iOS app.  The handshake carries the clock (and
-                         * GPS when available) and returns the firmware version. */
-                        val initialFix = location.fix.value
+                         * as the iOS app.  The handshake carries the clock and
+                         * returns the firmware version. */
                         var version = ""
+                        var lastError = ""
                         for (attempt in 0 until 3) {
                             try {
-                                version = ble.k10Handshake(initialFix?.lat, initialFix?.lon)
-                                break
-                            } catch (_: Exception) {
-                                if (attempt < 2) delay(300)
+                                version = ble.k10Handshake()
+                                if (version.isNotEmpty()) break
+                                lastError = "回复无版本串"
+                            } catch (e: Exception) {
+                                lastError = e.message ?: e.javaClass.simpleName
                             }
+                            RailDebug.log(
+                                "BLE",
+                                "K10 握手第 ${attempt + 1} 次失败：$lastError"
+                            )
+                            if (attempt < 2) delay(300)
                         }
                         RailDebug.log(
                             "BLE",
-                            "K10 握手${if (version.isNotEmpty()) "成功：$version" else "未收到 0x02BD"}"
+                            "K10 握手${if (version.isNotEmpty()) "成功：$version" else "失败：$lastError"}"
                         )
                         linkState.value = LinkState.Connected(Transport.BLE, name, version)
                         while (activeTransport.value == Transport.BLE &&

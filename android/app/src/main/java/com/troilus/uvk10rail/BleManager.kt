@@ -17,6 +17,8 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CompletableDeferred
@@ -34,6 +36,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
@@ -107,6 +111,10 @@ class BleManager(private val appContext: Context) {
     private var readAck: CompletableDeferred<ByteArray?>? = null
     private var mtu = 23
     private var scanCallback: ScanCallback? = null
+    /** Serialises writes: a 2 s poll must never interleave with a handshake. */
+    private val writeLock = Mutex()
+    /** Last logged write description, so the 2 s poll does not flood the log. */
+    private var lastWriteDesc = ""
 
     sealed class BleState {
         object Disconnected : BleState()
@@ -166,6 +174,7 @@ class BleManager(private val appContext: Context) {
         dialect = Dialect.UNKNOWN
         lastFrameMs = 0L
         mtu = 23
+        lastWriteDesc = ""
         writeChar = null
         notifyChar = null
         configChar = null
@@ -316,16 +325,23 @@ class BleManager(private val appContext: Context) {
                 connectDeferred?.complete(false)
                 return
             }
-            if (dialect == Dialect.K1_ADAPTER) {
-                /* Ask for a bigger MTU only after the CCCD write completed;
-                 * requestMtu also blocks the GATT queue. */
-                mtuAck = CompletableDeferred()
-                if (!g.requestMtu(185)) {
-                    mtuAck = null
-                    finishConnected()
-                }
-            } else {
+            /* Ask for a bigger MTU only after the CCCD write completed;
+             * requestMtu also blocks the GATT queue.  Both dialects want it:
+             * a K10 0x0741/0x0744 reply is up to 80 B (4-5 notifications at
+             * MTU 23), and one write per frame keeps the module happy. */
+            mtuAck = CompletableDeferred()
+            if (!g.requestMtu(185)) {
+                mtuAck = null
                 finishConnected()
+            } else {
+                /* A stack that never answers must not hold the link up. */
+                Handler(Looper.getMainLooper()).postDelayed({
+                    if (mtuAck != null) {
+                        mtuAck = null
+                        RailDebug.log("BLE", "requestMtu 无应答，按 MTU 23 继续")
+                        finishConnected()
+                    }
+                }, 1500)
             }
         }
 
@@ -415,52 +431,60 @@ class BleManager(private val appContext: Context) {
         }
     }
 
-    internal suspend fun writeRaw(bytes: ByteArray) {
+    /**
+     * Send one frame, chunked to MTU-3.
+     *
+     * Write type: a Bluetooth write *without* response (Write Command) is
+     * tried first on every dialect.  The K10 module's FFF2 forwards only
+     * Write Commands - an acked Write Request succeeds at the GATT layer but
+     * the module passes nothing to the radio (measured with Web Bluetooth on
+     * the real radio on 2026-12-24: 0x02BC/0x0740 got no notification as
+     * Write Requests and answered 0x02BD/0x0741 at once as Write Commands).
+     * The acked path stays as a fallback for a module that rejects it, and
+     * its wait is bounded so a silent module cannot hang the session.
+     */
+    internal suspend fun writeRaw(bytes: ByteArray) = writeLock.withLock {
         val ch = writeChar ?: throw IllegalStateException("未连接")
         val g = gatt ?: throw IllegalStateException("未连接")
         val chunkSize = (mtu - 3).coerceAtLeast(20)
-        /* Same preference as the iOS K10BleManager: K-head FF02 is
-         * write-without-response, K10's FFF2 wants the ack (with-response).
-         * The with-response wait is bounded so a module that never calls
-         * onCharacteristicWrite cannot hang the session forever. */
         val canWrite =
             (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
-        val noResponse = if (dialect == Dialect.K1_ADAPTER) {
-            (ch.properties and
-                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
-        } else {
-            !canWrite && (ch.properties and
-                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        val canNr = (ch.properties and
+            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        if (!canWrite && !canNr) throw IllegalStateException("写特征不可写")
+        var useNr = canNr
+        val chunks = (bytes.size + chunkSize - 1) / chunkSize
+        val desc = "${if (useNr) "无应答" else "带应答"}写 · props=0x%02X · MTU=$mtu"
+            .format(Locale.US, ch.properties)
+        if (desc != lastWriteDesc) {
+            lastWriteDesc = desc
+            RailDebug.log("BLE", "TX $desc")
+        }
+        if (chunks > 1) {
+            RailDebug.log("BLE", "TX ${bytes.size} B 分 $chunks 包")
         }
         var offset = 0
         while (offset < bytes.size) {
             val chunk = bytes.copyOfRange(offset, kotlin.math.min(offset + chunkSize, bytes.size))
-            if (noResponse) {
-                val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    g.writeCharacteristic(
-                        ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                    ) == android.bluetooth.BluetoothStatusCodes.SUCCESS
-                } else {
-                    @Suppress("DEPRECATION")
-                    ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                    @Suppress("DEPRECATION")
-                    ch.value = chunk
-                    @Suppress("DEPRECATION")
-                    g.writeCharacteristic(ch)
+            var sent = false
+            if (useNr) {
+                sent = try {
+                    writeChunk(g, ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                } catch (e: Exception) {
+                    if (!canWrite) throw e
+                    RailDebug.log("BLE", "无应答写被拒绝（${e.message}），改用带应答")
+                    false
                 }
-                if (!ok) throw IllegalStateException("写入失败")
-            } else {
+                if (!sent && canWrite) {
+                    useNr = false
+                }
+                if (!sent && !canWrite) throw IllegalStateException("写入失败")
+            }
+            if (!useNr) {
                 writeAck = CompletableDeferred()
-                val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    g.writeCharacteristic(
-                        ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                    ) == android.bluetooth.BluetoothStatusCodes.SUCCESS
-                } else {
-                    @Suppress("DEPRECATION")
-                    ch.value = chunk
-                    @Suppress("DEPRECATION")
-                    g.writeCharacteristic(ch)
-                }
+                val started = writeChunk(
+                    g, ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                )
                 val ack = if (started) {
                     withTimeoutOrNull(2500) { writeAck?.await() }
                 } else {
@@ -470,7 +494,28 @@ class BleManager(private val appContext: Context) {
                 if (ack != true) throw IllegalStateException("写入失败")
             }
             offset += chunkSize
+            /* The module needs a gap between the packets of one frame: it
+             * drops a write that lands while it is still forwarding the
+             * previous one (the web page waits CHUNK_GAP_MS = 5 ms). */
+            if (offset < bytes.size) delay(5)
         }
+    }
+
+    private fun writeChunk(
+        g: BluetoothGatt,
+        ch: BluetoothGattCharacteristic,
+        chunk: ByteArray,
+        type: Int
+    ): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        g.writeCharacteristic(ch, chunk, type) ==
+            android.bluetooth.BluetoothStatusCodes.SUCCESS
+    } else {
+        @Suppress("DEPRECATION")
+        ch.writeType = type
+        @Suppress("DEPRECATION")
+        ch.value = chunk
+        @Suppress("DEPRECATION")
+        g.writeCharacteristic(ch)
     }
 
     /** Send a command and await the first frame with the expected reply cmd. */
@@ -595,18 +640,18 @@ class BleManager(private val appContext: Context) {
     }
 
     /** K10 Pro: 0x02BC -> 0x02BD, whose body starts with the firmware
-     *  version string.  Carries the phone clock (and optional GPS) to the
-     *  radio; the firmware also answers this for the K10-Pro dialect. */
-    suspend fun k10Handshake(latDeg: Double? = null, lonDeg: Double? = null): String {
+     *  version string.  Carries the phone clock to the radio; the firmware
+     *  ignores a phone-position block in this command, so none is sent. */
+    suspend fun k10Handshake(): String {
         val rep = sendFrame(
-            BleProtocol.makeHandshake(latDeg = latDeg, lonDeg = lonDeg),
+            BleProtocol.makeHandshake(),
             BleProtocol.REP_HANDSHAKE,
             3500L
         )
         return BleProtocol.versionOfBody(rep.body)
     }
 
-    suspend fun handshake(latDeg: Double? = null, lonDeg: Double? = null) {
+    suspend fun handshake() {
         if (dialect == Dialect.K1_ADAPTER) {
             /* 0x0514 -> 0x0515 (16-byte version).  K1 CMD_0514 also turns the
              * backlight off and holds the serial/TX lease for 6 s; that is the
@@ -615,7 +660,7 @@ class BleManager(private val appContext: Context) {
             writeRaw(UvVcpProtocol.makeDevInfo())
             return
         }
-        k10Handshake(latDeg = latDeg, lonDeg = lonDeg)
+        k10Handshake()
     }
 
     suspend fun pollRail(): BleProtocol.DecodedFrame = sendCommand(
@@ -648,6 +693,7 @@ class BleManager(private val appContext: Context) {
         dialect = Dialect.UNKNOWN
         lastFrameMs = 0L
         mtu = 23
+        lastWriteDesc = ""
         parser.reset()
         k1Parser.reset()
         _state.value = BleState.Disconnected
