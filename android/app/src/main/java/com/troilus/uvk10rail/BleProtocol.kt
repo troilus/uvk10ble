@@ -18,6 +18,7 @@ object BleProtocol {
     const val NOTIFY_UUID = "0000fff3-0000-1000-8000-00805f9b34fb"
 
     const val CMD_HANDSHAKE: Int = 0x02BC      // -> 0x02BD
+    const val REP_HANDSHAKE: Int = 0x02BD
     const val CMD_RAIL_POLL: Int = 0x0740      // -> 0x0741
     const val REP_RAIL_POLL: Int = 0x0741
     const val IND_RAIL_PUSH: Int = 0x0744      // unsolicited one record
@@ -176,6 +177,13 @@ object BleProtocol {
     }
 
     data class DecodedFrame(val cmd: Int, val body: ByteArray, val payload: ByteArray)
+
+    /** 0x02BD body: first 16 bytes are the NUL-terminated firmware version. */
+    fun versionOfBody(body: ByteArray): String {
+        var end = 0
+        while (end < body.size && end < 16 && body[end].toInt() != 0) end++
+        return String(body, 0, end, Charsets.US_ASCII).trim()
+    }
 
     // ---- little-endian helpers ----
     fun putU16(b: ByteArray, off: Int, v: UShort) {

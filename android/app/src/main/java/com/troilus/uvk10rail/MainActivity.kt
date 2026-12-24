@@ -531,6 +531,18 @@ class MainActivity : ComponentActivity() {
                             push = f.cmd == BleProtocol.IND_RAIL_PUSH
                         )
                     }
+                    BleProtocol.REP_HANDSHAKE -> {
+                        /* Late 0x02BD (after the handshake wait): fill in the
+                         * firmware version on the connected banner. */
+                        val v = BleProtocol.versionOfBody(f.body)
+                        val s = linkState.value
+                        if (v.isNotEmpty() && s is LinkState.Connected &&
+                            s.transport == Transport.BLE && s.version != v
+                        ) {
+                            linkState.value = s.copy(version = v)
+                        }
+                        RailDebug.log("BLE", "← 0x02BD ${f.body.size}B “$v”")
+                    }
                     UvVcpProtocol.REP_DEV_INFO -> {
                         /* K-head bridge: 0x0515 carries the K1/K5 version. */
                         val v = UvVcpProtocol.versionOf(f.body)
@@ -735,8 +747,25 @@ class MainActivity : ComponentActivity() {
                     if (ble.dialect == BleManager.Dialect.K1_ADAPTER) {
                         runK1BleSession(name)
                     } else {
-                        try { ble.handshake() } catch (_: Exception) { }
-                        linkState.value = LinkState.Connected(Transport.BLE, name)
+                        /* K10 Pro built-in BLE: 0x0744 push is primary and the
+                         * 2 s 0x0740 poll is only the catch-up fallback, same
+                         * as the iOS app.  The handshake carries the clock (and
+                         * GPS when available) and returns the firmware version. */
+                        val initialFix = location.fix.value
+                        var version = ""
+                        for (attempt in 0 until 3) {
+                            try {
+                                version = ble.k10Handshake(initialFix?.lat, initialFix?.lon)
+                                break
+                            } catch (_: Exception) {
+                                if (attempt < 2) delay(300)
+                            }
+                        }
+                        RailDebug.log(
+                            "BLE",
+                            "K10 握手${if (version.isNotEmpty()) "成功：$version" else "未收到 0x02BD"}"
+                        )
+                        linkState.value = LinkState.Connected(Transport.BLE, name, version)
                         while (activeTransport.value == Transport.BLE &&
                             ble.state.value is BleManager.BleState.Connected
                         ) {
@@ -1172,6 +1201,9 @@ private fun RailScreen(
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     var screen by rememberSaveable { mutableStateOf("main") }
+    /* K10 Pro is receive-only in this app for now: the writing tools keep the
+     * K1/K5 address layouts and must not touch it. */
+    val toolsEnabled = radioModel.isNotEmpty() && radioModel != "k10"
     /* 时刻经由信息 page stack: the list, then at most one card.  Hoisted here
      * so the top-bar arrow and the system back key pop one level at a time
      * instead of leaving the whole screen. */
@@ -1250,7 +1282,7 @@ private fun RailScreen(
                             label = "固件工具（测试版）",
                             icon = Icons.Filled.Build,
                             selected = screen == "tools",
-                            enabled = radioModel.isNotEmpty()
+                            enabled = toolsEnabled
                         ) {
                             screen = "tools"
                             scope.launch { drawerState.close() }
@@ -1259,7 +1291,7 @@ private fun RailScreen(
                             label = "频率编辑器（测试版）",
                             icon = Icons.Filled.Train,
                             selected = screen == "channels",
-                            enabled = radioModel.isNotEmpty()
+                            enabled = toolsEnabled
                         ) {
                             screen = "channels"
                             scope.launch { drawerState.close() }
@@ -1268,7 +1300,7 @@ private fun RailScreen(
                             label = "电台设置（测试版）",
                             icon = Icons.Filled.Settings,
                             selected = screen == "radioset",
-                            enabled = radioModel.isNotEmpty()
+                            enabled = toolsEnabled
                         ) {
                             screen = "radioset"
                             scope.launch { drawerState.close() }
@@ -1276,6 +1308,13 @@ private fun RailScreen(
                         if (radioModel.isEmpty()) {
                             Text(
                                 "先在“设置 → 机型”里选择机型，上面的三个工具才可用。",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp)
+                            )
+                        } else if (radioModel == "k10") {
+                            Text(
+                                "K10 Pro 目前仅支持蓝牙接收记录，固件工具 / 频率编辑器 / 电台设置暂不可用。",
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.outline,
                                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp)
@@ -1416,24 +1455,37 @@ private fun RailScreen(
                 )
                 "achievements" -> AchievementScreen(achievements)
                 "tools", "channels", "radioset" -> {
-                    val toolTarget = ToolTarget(
-                        device = toolDevice,
-                        ble = if (toolBleReady) bleManager else null,
-                        blockedReason = if (
-                            linkState is LinkState.Connected &&
-                            linkState.transport == Transport.BLE &&
-                            !toolBleReady
+                    if (radioModel == "k10") {
+                        Box(
+                            Modifier.fillMaxSize().padding(24.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            "K10 Pro 内置蓝牙只能收记录，写操作请用 USB 或 K 头蓝牙适配器"
-                        } else null,
-                        model = radioModel,
-                        onPrepare = onToolPrepare,
-                        onFinished = onToolFinished
-                    )
-                    when (screen) {
-                        "tools" -> FirmwareToolsScreen(toolTarget)
-                        "channels" -> ChannelEditorScreen(toolTarget)
-                        else -> RadioSettingsScreen(toolTarget)
+                            Text(
+                                "K10 Pro 目前仅支持蓝牙接收记录，暂不支持固件工具 / 频率编辑器 / 电台设置。",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+                    } else {
+                        val toolTarget = ToolTarget(
+                            device = toolDevice,
+                            ble = if (toolBleReady) bleManager else null,
+                            blockedReason = if (
+                                linkState is LinkState.Connected &&
+                                linkState.transport == Transport.BLE &&
+                                !toolBleReady
+                            ) {
+                                "K10 Pro 内置蓝牙只能收记录，写操作请用 USB 或 K 头蓝牙适配器"
+                            } else null,
+                            model = radioModel,
+                            onPrepare = onToolPrepare,
+                            onFinished = onToolFinished
+                        )
+                        when (screen) {
+                            "tools" -> FirmwareToolsScreen(toolTarget)
+                            "channels" -> ChannelEditorScreen(toolTarget)
+                            else -> RadioSettingsScreen(toolTarget)
+                        }
                     }
                 }
                 "settings" -> SettingsSub(
@@ -3040,7 +3092,7 @@ private fun SettingsSub(
                     Text("电台机型", fontWeight = FontWeight.SemiBold)
                     Text(
                         "固件工具、频率编辑器、电台设置按机型使用不同地址，" +
-                            "未选择时这三个工具不可用。",
+                            "未选择或选择 K10 时这三个工具不可用；K10 Pro 目前仅支持蓝牙接收记录。",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.outline
                     )
@@ -3050,11 +3102,21 @@ private fun SettingsSub(
                     RadioModelChoice("K1 / K5/K6 V3", "K1、K5/K6 V3 · Type-C 或 K 头", radioModel == "k1v3") {
                         onRadioModel("k1v3")
                     }
+                    RadioModelChoice("K10 Pro", "内置蓝牙接收记录 · 暂不支持设备管理工具", radioModel == "k10") {
+                        onRadioModel("k10")
+                    }
                     if (radioModel.isEmpty()) {
                         Text(
                             "未选择机型：固件工具 / 频率编辑器 / 电台设置 暂不可用",
                             fontSize = 11.sp,
                             color = Color(0xFFC62828),
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    } else if (radioModel == "k10") {
+                        Text(
+                            "K10 Pro：仅支持蓝牙接收记录，固件工具 / 频率编辑器 / 电台设置暂不可用",
+                            fontSize = 11.sp,
+                            color = Color(0xFF546E7A),
                             modifier = Modifier.padding(top = 4.dp)
                         )
                     }

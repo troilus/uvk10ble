@@ -23,8 +23,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -417,14 +419,19 @@ class BleManager(private val appContext: Context) {
         val ch = writeChar ?: throw IllegalStateException("未连接")
         val g = gatt ?: throw IllegalStateException("未连接")
         val chunkSize = (mtu - 3).coerceAtLeast(20)
-        /* The K-head bridge's FF02 is write-without-response: waiting for
-         * onCharacteristicWrite would time out.  K10's FFF2 wants the ack. */
-        val noResponse =
+        /* Same preference as the iOS K10BleManager: K-head FF02 is
+         * write-without-response, K10's FFF2 wants the ack (with-response).
+         * The with-response wait is bounded so a module that never calls
+         * onCharacteristicWrite cannot hang the session forever. */
+        val canWrite =
+            (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
+        val noResponse = if (dialect == Dialect.K1_ADAPTER) {
             (ch.properties and
-                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0 &&
-            (dialect == Dialect.K1_ADAPTER ||
-                (ch.properties and
-                    BluetoothGattCharacteristic.PROPERTY_WRITE) == 0)
+                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        } else {
+            !canWrite && (ch.properties and
+                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        }
         var offset = 0
         while (offset < bytes.size) {
             val chunk = bytes.copyOfRange(offset, kotlin.math.min(offset + chunkSize, bytes.size))
@@ -444,7 +451,7 @@ class BleManager(private val appContext: Context) {
                 if (!ok) throw IllegalStateException("写入失败")
             } else {
                 writeAck = CompletableDeferred()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     g.writeCharacteristic(ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
                 } else {
                     @Suppress("DEPRECATION")
@@ -452,14 +459,28 @@ class BleManager(private val appContext: Context) {
                     @Suppress("DEPRECATION")
                     g.writeCharacteristic(ch)
                 }
-                if (writeAck?.await() != true) throw IllegalStateException("写入失败")
+                val ack = if (started) {
+                    withTimeoutOrNull(2500) { writeAck?.await() }
+                } else {
+                    null
+                }
+                writeAck = null
+                if (ack != true) throw IllegalStateException("写入失败")
             }
             offset += chunkSize
         }
     }
 
     /** Send a command and await the first frame with the expected reply cmd. */
-    suspend fun sendCommand(cmd: Int, expectReply: Int, timeoutMs: Long = 3500L): BleProtocol.DecodedFrame {
+    suspend fun sendCommand(cmd: Int, expectReply: Int, timeoutMs: Long = 3500L): BleProtocol.DecodedFrame =
+        sendFrame(BleProtocol.packFrame(cmd), expectReply, timeoutMs)
+
+    /** Send one already-built frame and await the first matching reply. */
+    suspend fun sendFrame(
+        frame: ByteArray,
+        expectReply: Int,
+        timeoutMs: Long = 3500L
+    ): BleProtocol.DecodedFrame {
         // Subscribe BEFORE writing so a fast reply isn't missed.
         val deferred = CompletableDeferred<BleProtocol.DecodedFrame>()
         val scope = MainScope()
@@ -467,10 +488,13 @@ class BleManager(private val appContext: Context) {
             frames.first { it.cmd == expectReply }.let { deferred.complete(it) }
         }
         return try {
-            writeRaw(BleProtocol.packFrame(cmd))
+            // Let the collector subscribe before the first byte goes out.
+            yield()
+            writeRaw(frame)
             withTimeout(timeoutMs) { deferred.await() }
         } finally {
             collector.cancel()
+            scope.cancel()
         }
     }
 
@@ -558,7 +582,7 @@ class BleManager(private val appContext: Context) {
                 continue
             }
             if (!useResponse) return true
-            val ack = withTimeoutOrNull(1500) { writeAck?.await() }
+            val ack = withTimeoutOrNull(2500) { writeAck?.await() }
             writeAck = null
             if (ack == true) return true
             if (ack == null) return true /* accepted, no callback */
@@ -566,6 +590,18 @@ class BleManager(private val appContext: Context) {
             delay(200)
         }
         return false
+    }
+
+    /** K10 Pro: 0x02BC -> 0x02BD, whose body starts with the firmware
+     *  version string.  Carries the phone clock (and optional GPS) to the
+     *  radio; the firmware also answers this for the K10-Pro dialect. */
+    suspend fun k10Handshake(latDeg: Double? = null, lonDeg: Double? = null): String {
+        val rep = sendFrame(
+            BleProtocol.makeHandshake(latDeg = latDeg, lonDeg = lonDeg),
+            BleProtocol.REP_HANDSHAKE,
+            3500L
+        )
+        return BleProtocol.versionOfBody(rep.body)
     }
 
     suspend fun handshake(latDeg: Double? = null, lonDeg: Double? = null) {
@@ -577,7 +613,7 @@ class BleManager(private val appContext: Context) {
             writeRaw(UvVcpProtocol.makeDevInfo())
             return
         }
-        writeRaw(BleProtocol.makeHandshake(latDeg = latDeg, lonDeg = lonDeg))
+        k10Handshake(latDeg = latDeg, lonDeg = lonDeg)
     }
 
     suspend fun pollRail(): BleProtocol.DecodedFrame = sendCommand(

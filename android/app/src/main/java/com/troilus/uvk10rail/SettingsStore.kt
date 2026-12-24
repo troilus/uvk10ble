@@ -136,15 +136,16 @@ class SettingsStore(context: Context) {
         prefs.edit().putString(KEY_NOTIFY_KEYWORDS, raw).apply()
     }
 
-    /** 机型："" 未选择, "v1" = K5/K6 V1, "k1v3" = K1 / K5/K6 V3.
+    /** 机型："" 未选择, "v1" = K5/K6 V1, "k1v3" = K1 / K5/K6 V3,
+     *  "k10" = K10 Pro (receive only, no device-management tools yet).
      *  The writing tools (固件工具 / 频率编辑器 / 电台设置) refuse to run
-     *  until this is set, because every address and record layout depends on
-     *  it. */
+     *  until a supported model is set, because every address and record
+     *  layout depends on it. */
     private val _radioModel = MutableStateFlow(prefs.getString(KEY_RADIO_MODEL, "") ?: "")
     val radioModel: StateFlow<String> = _radioModel
 
     fun setRadioModel(value: String) {
-        val v = if (value == "v1" || value == "k1v3") value else ""
+        val v = if (value == "v1" || value == "k1v3" || value == "k10") value else ""
         _radioModel.value = v
         prefs.edit().putString(KEY_RADIO_MODEL, v).apply()
     }
